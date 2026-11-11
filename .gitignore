@@ -1,0 +1,15 @@
+# Credentials and per-user state — never in the repo
+rclone.conf
+settings.yaml
+*.log
+.state/
+trash/
+
+# Generated project-state views
+STATE.md
+dashboard.html
+adr.html
+__pycache__/
+
+# CI-generated dashboard output
+_site/

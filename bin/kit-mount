@@ -1,0 +1,648 @@
+#!/usr/bin/env python3
+"""kit-mount — the Sync Kit mount manager (Phase 1).
+
+Mounts each configured remote with `rclone nfsmount` (rclone's
+built-in NFS server on loopback — no macFUSE, no Reduced Security;
+architecture boundary rule). Mounted files behave odrive-style:
+opening a file downloads a real local copy into the VFS cache;
+cache entries untouched past mount.cache.max_age, or beyond
+mount.cache.max_size (least-recently-used first), are evicted back
+to cloud-only. That is opportunistic offline only — the kit is
+mount-only (ADR-005): NO folder is guaranteed offline, and the
+bisync offline layer is parked, not installed.
+
+Modes:
+  kit-mount start [NAME]     mount directly (rclone --daemon)
+  kit-mount stop  [NAME]     unmount; --force escalates to a forced
+                             unmount when the normal one fails
+                             (under launchd, use agents unload to
+                             stop a mount permanently)
+  kit-mount status           per-remote state: mounted? agent? cache?
+  kit-mount serve NAME       internal: the LaunchAgent entry point.
+                             Prepares the mountpoint (same non-empty
+                             safety check as start), force-unmounts
+                             a mount that is in the mount table but
+                             no longer responding (stale — its
+                             rclone died), then execs rclone in the
+                             foreground so launchd supervises rclone
+                             itself.
+  kit-mount agents write     render LaunchAgent plists from settings
+                             (mountpoints are prepared/checked too)
+  kit-mount agents load      write + load them (login mounts,
+                             supervised by launchd with KeepAlive)
+  kit-mount agents unload    unload + remove them
+
+Global: --dry-run prints every command instead of running it;
+--read-only mounts read-only (first smoke tests); --settings PATH
+overrides settings discovery ($SYNCKIT_SETTINGS, else
+<kit>/config/settings.yaml).
+
+Mount robustness: the NFS handle cache is on disk
+(--nfs-cache-type disk) under an explicit, kit-owned --cache-dir,
+so an rclone restart does not invalidate the kernel client's file
+handles; agents get ExitTimeOut 60 so launchd gives rclone a
+minute to flush its cache on shutdown before SIGKILL.
+
+Credentials: kit-mount never touches the secret itself. rclone
+reads its own config; when the config is encrypted, launchd agents
+carry RCLONE_PASSWORD_COMMAND — always the kit's standard macOS
+Keychain command, never a value copied from the caller's shell
+(a shell could hold a literal-password command, which would land
+in the plist in plaintext; a non-standard value is refused).
+
+launchd PATH: agents do NOT inherit the user's shell PATH, and
+launchd's default (/usr/bin:/bin:/usr/sbin:/sbin) does not include
+Homebrew's bin directory, where rclone normally lives. So at
+`agents write` time the kit resolves rclone's ABSOLUTE path in the
+caller's shell (where PATH is complete) and bakes it into the
+plist twice over: as serve's --rclone argument, and as a PATH
+environment variable covering the standard install locations for
+the helper tools serve shells out to (mount, umount, ls). The
+plist's /usr/bin/python3 is the macOS system python shim; it needs
+the Xcode Command Line Tools, which a Homebrew install already
+provides (Homebrew installs them as part of its own setup).
+
+Version gate: the mount command needs rclone >= 1.68.0 (nfsmount
+plus the on-disk NFS handle cache selected by --nfs-cache-type
+disk). `start` and `agents write` check `rclone version` first and
+fail with an upgrade instruction instead of rclone's own confusing
+flag error.
+
+Permissions: plists are written 0600, the log directory is 0700,
+and per-remote log files are pre-created 0600 before rclone or
+launchd appends to them — logs can contain file names, so they are
+owner-only from the first byte.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import plistlib
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+
+KIT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(KIT_ROOT, "lib"))
+
+from kit_settings import load_settings, expand, mountable_remotes, SettingsError  # noqa: E402
+
+LABEL_PREFIX = "com.synckit.mount"
+DEFAULT_PASSWORD_COMMAND = "/usr/bin/security find-generic-password -a rclone -s rclone.conf -w"
+PROBE_TIMEOUT = 5
+
+
+# ------------------------------------------------------------------ paths
+
+def settings_path(cli_value):
+    if cli_value:
+        return cli_value
+    if os.environ.get("SYNCKIT_SETTINGS"):
+        return os.environ["SYNCKIT_SETTINGS"]
+    return os.path.join(KIT_ROOT, "config", "settings.yaml")
+
+
+def log_dir():
+    return expand(os.environ.get("SYNCKIT_LOG_DIR", "~/Library/Logs/SyncKit"))
+
+
+def launchagents_dir():
+    return expand(os.environ.get("SYNCKIT_LAUNCHAGENTS_DIR", "~/Library/LaunchAgents"))
+
+
+# ------------------------------------------------------------------ privacy
+
+def ensure_private_dir(path: str):
+    """Create a kit-owned directory only its owner can read (0700).
+    Used for the log directory: mount logs can contain file names."""
+    os.makedirs(path, exist_ok=True)
+    os.chmod(path, 0o700)
+
+
+def ensure_private_file(path: str):
+    """Create a file if needed and restrict it to its owner (0600).
+    Log files are pre-created this way before rclone or launchd
+    writes to them, so the restrictive mode is in place from the
+    first byte (both append to an existing file without changing
+    its permissions)."""
+    with open(path, "a"):
+        pass
+    os.chmod(path, 0o600)
+
+
+def label_for(remote: str) -> str:
+    safe = "".join(c if (c.isalnum() or c in "-.") else "-" for c in remote)
+    return f"{LABEL_PREFIX}.{safe}"
+
+
+def plist_path(remote: str) -> str:
+    return os.path.join(launchagents_dir(), label_for(remote) + ".plist")
+
+
+def mountpoint_for(settings, remote: str) -> str:
+    # realpath: the kernel records the RESOLVED path in the mount
+    # table (a mountpoint reached through a symlink is listed under
+    # its target), so every comparison, creation and rclone argument
+    # must use the resolved path too — otherwise a base_dir that
+    # traverses a symlink reads as "not mounted" forever.
+    return os.path.realpath(os.path.join(expand(settings["mount"]["base_dir"]), remote))
+
+
+def cache_dir_for(settings) -> str:
+    return os.path.realpath(expand(settings["mount"]["cache"]["dir"]))
+
+
+# ------------------------------------------------------------------ shell
+
+DRY_RUN = False
+READ_ONLY = False
+
+
+def run(cmd, check=False, timeout=None):
+    """Run a command and return its CompletedProcess. Never raises for
+    a non-zero exit (callers decide what a failure means and report it
+    in their own words); a missing executable becomes returncode 127."""
+    printable = " ".join(cmd)
+    if DRY_RUN:
+        print(f"  [dry-run] {printable}")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+    print(f"  $ {printable}")
+    try:
+        return subprocess.run(cmd, check=False, text=True, capture_output=True,
+                              timeout=timeout)
+    except FileNotFoundError:
+        return subprocess.CompletedProcess(cmd, 127, "", f"{cmd[0]}: not found")
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(cmd, 124, "", f"{cmd[0]}: timed out")
+
+
+def is_mounted(path: str) -> bool:
+    """True if `path` is a mountpoint in the system mount table.
+
+    Matches the mount output for this exact mountpoint
+    (" on <path> (") instead of parsing every line into a path:
+    blind parsing truncates any mountpoint that itself contains
+    " (" (e.g. a base folder named "Cloud (old)"), while an exact
+    substring match has no such failure mode.
+    """
+    try:
+        out = subprocess.run(["mount"], capture_output=True, text=True).stdout
+    except FileNotFoundError:
+        return False
+    needle = f" on {path} ("
+    return any(needle in line for line in out.splitlines())
+
+
+def directory_entries(path: str, timeout=PROBE_TIMEOUT):
+    """List a directory with a hard timeout. A stale NFS mount can
+    block a plain os.listdir() indefinitely; going through `ls` in a
+    subprocess keeps the hang in the child, where the timeout kills
+    it, and turns it into a SettingsError the caller can act on."""
+    ls = shutil.which("ls")
+    if not ls:
+        return os.listdir(path)
+    try:
+        res = subprocess.run([ls, "-A", path], capture_output=True, text=True,
+                             timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise SettingsError(
+            f"timed out after {timeout}s listing {path} — it may be a stale "
+            "mount whose rclone process died. Recover with "
+            "'kit-mount stop <remote> --force', then start again.")
+    if res.returncode != 0:
+        raise SettingsError(f"cannot list {path}: {res.stderr.strip()}")
+    return [line for line in res.stdout.splitlines() if line]
+
+
+def probe_mount(path: str) -> bool:
+    """True if the mounted filesystem at path answers a listing.
+
+    The probe runs in a daemon thread and the caller waits only
+    PROBE_TIMEOUT + 2 seconds for the thread, never for the listing
+    itself. Reason: directory_entries enforces its timeout through
+    subprocess.run, which on timeout kills the child and then WAITS
+    for it — and a child stuck in uninterruptible NFS sleep (the
+    exact stale-mount case this probe exists for) may not die when
+    killed, so the wait itself can hang forever and silently wedge
+    the recovery this probe feeds. A daemon thread cannot block the
+    caller or the process exit: if it is still stuck when the wait
+    expires, the mount is treated as not responding and the thread
+    is abandoned (it is discarded when serve execs rclone or the
+    process exits, and the force-unmount that follows is also what
+    is most likely to release the stuck listing).
+    """
+    result = [False]
+
+    def _check():
+        try:
+            directory_entries(path)
+            result[0] = True
+        except SettingsError:
+            result[0] = False
+
+    worker = threading.Thread(target=_check, daemon=True)
+    worker.start()
+    worker.join(PROBE_TIMEOUT + 2)
+    if worker.is_alive():
+        return False
+    return result[0]
+
+
+# ------------------------------------------------------------------ mounts
+
+RCLONE_BIN = None  # set from serve's --rclone argument (agents pass
+# the absolute path resolved at `agents write` time)
+
+
+def rclone_bin():
+    if RCLONE_BIN:
+        return RCLONE_BIN
+    path = shutil.which("rclone")
+    if not path:
+        raise SettingsError("rclone not found on PATH — install rclone first (see setup.md)")
+    return path
+
+
+MIN_RCLONE_VERSION = (1, 68, 0)  # nfsmount itself arrived in 1.65.0;
+# the on-disk NFS handle cache that --nfs-cache-type disk selects was
+# implemented in 1.68.0 (rclone changelog, 2024-09-08). Older rclone
+# fails on that flag with a confusing "unknown flag" style error, so
+# the kit checks up front and says what to do instead.
+
+
+def check_rclone_version():
+    """Fail early and clearly if the rclone on hand predates the
+    flags the kit's mount command is built from."""
+    binary = rclone_bin()
+    try:
+        res = subprocess.run([binary, "version"], capture_output=True,
+                             text=True, timeout=15)
+    except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+        raise SettingsError(f"could not run 'rclone version': {exc}")
+    m = re.search(r"v(\d+)\.(\d+)\.(\d+)", res.stdout or "")
+    if not m:
+        raise SettingsError(
+            "could not determine the rclone version from `rclone version` "
+            f"output — the kit needs rclone >= v{'.'.join(map(str, MIN_RCLONE_VERSION))}; "
+            "check the install (see setup.md)")
+    found = tuple(int(g) for g in m.groups())
+    if found < MIN_RCLONE_VERSION:
+        raise SettingsError(
+            f"rclone v{'.'.join(map(str, found))} is too old for this kit: "
+            f"it needs >= v{'.'.join(map(str, MIN_RCLONE_VERSION))} "
+            "(the mount layer uses nfsmount with an on-disk NFS handle "
+            "cache, --nfs-cache-type disk). Upgrade rclone first "
+            "(e.g. `brew upgrade rclone`) and re-run.")
+
+
+def mount_wait_seconds() -> float:
+    """How long `start` waits for a --daemon mount to actually appear
+    in the mount table before calling it a failure. Overridable via
+    $SYNCKIT_MOUNT_WAIT (seconds) for slow machines."""
+    try:
+        return float(os.environ.get("SYNCKIT_MOUNT_WAIT", "10"))
+    except ValueError:
+        return 10.0
+
+
+def wait_for_mount(mp: str, timeout=None) -> bool:
+    """Poll the mount table until mp appears or the timeout passes.
+    `rclone --daemon` exits as soon as the daemon is spawned, which
+    is BEFORE the mount necessarily exists, so its exit code alone
+    cannot distinguish a working mount from one that died on the
+    way up."""
+    deadline = time.monotonic() + (mount_wait_seconds() if timeout is None else timeout)
+    while True:
+        if is_mounted(mp):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.25)
+
+
+def nfsmount_args(settings, remote: str):
+    cache = settings["mount"]["cache"]
+    args = [
+        "nfsmount", f"{remote}:", mountpoint_for(settings, remote),
+        "--vfs-cache-mode", str(cache["mode"]),
+        "--vfs-cache-max-age", str(cache["max_age"]),
+        "--vfs-cache-max-size", str(cache["max_size"]),
+        "--cache-dir", cache_dir_for(settings),
+        "--nfs-cache-type", "disk",
+    ]
+    if READ_ONLY:
+        args.append("--read-only")
+    return args
+
+
+def prepare_mountpoint(settings, remote: str, dry_run=False):
+    """Create the mountpoint if needed and prove it is safe to mount
+    over: an existing mount is left alone; an existing real directory
+    must be empty (checked with a bounded listing), so a mount can
+    never silently hide local files."""
+    mp = mountpoint_for(settings, remote)
+    if is_mounted(mp):
+        return mp, False
+    if os.path.isdir(mp):
+        if directory_entries(mp):
+            raise SettingsError(
+                f"refusing to mount over non-empty directory {mp} — it is not a "
+                "current mount and hiding its contents under a mount could mask "
+                "local files. Move it aside or empty it first."
+            )
+    elif os.path.exists(mp):
+        raise SettingsError(f"mountpoint {mp} exists and is not a directory")
+    if dry_run:
+        if not os.path.exists(mp):
+            print(f"  [dry-run] create mountpoint {mp}")
+    else:
+        os.makedirs(mp, exist_ok=True)
+    return mp, True
+
+
+def unmount(mp: str, force=False) -> bool:
+    """Unmount, escalating only as far as asked. Returns True when the
+    path is out of the mount table afterwards."""
+    if not is_mounted(mp):
+        return True
+    res = run(["umount", mp])
+    if res.returncode != 0 and sys.platform == "darwin":
+        res = run(["diskutil", "unmount", mp])
+    if res.returncode != 0 and force:
+        print(f"  normal unmount failed; forcing unmount of {mp}")
+        res = run(["umount", "-f", mp])
+        if res.returncode != 0 and sys.platform == "darwin":
+            res = run(["diskutil", "unmount", "force", mp])
+    return not is_mounted(mp)
+
+
+def cmd_start(settings, names):
+    if not DRY_RUN:
+        check_rclone_version()
+    failures = []
+    for remote in names:
+        mp, fresh = prepare_mountpoint(settings, remote, dry_run=DRY_RUN)
+        if not fresh:
+            print(f"{remote}: already mounted at {mp}")
+            continue
+        log_file = os.path.join(log_dir(), f"mount-{remote}.log")
+        if not DRY_RUN:
+            ensure_private_dir(log_dir())
+            ensure_private_file(log_file)
+        cmd = [rclone_bin()] + nfsmount_args(settings, remote) + [
+            "--log-file", log_file, "--daemon",
+        ]
+        print(f"{remote}: mounting at {mp} (log: {log_file})")
+        res = run(cmd)
+        if res.returncode != 0:
+            failures.append(remote)
+            print(f"{remote}: rclone exited {res.returncode}: {res.stderr.strip()}",
+                  file=sys.stderr)
+        elif not DRY_RUN and not wait_for_mount(mp):
+            failures.append(remote)
+            print(f"{remote}: rclone started but the mount did not appear at "
+                  f"{mp} within {mount_wait_seconds():.0f}s — see the log above; "
+                  "a 'mounting at…' line alone is not proof the mount exists",
+                  file=sys.stderr)
+    if failures:
+        raise SettingsError(f"mount failed for: {', '.join(failures)} "
+                            "(see the per-remote logs in " + log_dir() + ")")
+
+
+def cmd_stop(settings, names, force=False):
+    failures = []
+    for remote in names:
+        mp = mountpoint_for(settings, remote)
+        if not is_mounted(mp):
+            print(f"{remote}: not mounted")
+            continue
+        print(f"{remote}: unmounting {mp}")
+        if unmount(mp, force=force):
+            print(f"{remote}: unmounted")
+        else:
+            failures.append(remote)
+            print(f"{remote}: unmount failed — if the mount is stale, retry "
+                  f"with 'kit-mount stop {remote} --force'", file=sys.stderr)
+        if os.path.exists(plist_path(remote)):
+            print(f"{remote}: note — a LaunchAgent exists; launchd may remount it. "
+                  "Use 'kit-mount agents unload' to stop it permanently.")
+    if failures:
+        raise SettingsError(f"unmount failed for: {', '.join(failures)}")
+
+
+def cmd_serve(settings, remote: str):
+    """LaunchAgent entry point: recover a stale mount if needed, run
+    the same mountpoint safety check as `start`, then exec rclone in
+    the foreground (launchd ends up supervising rclone itself)."""
+    mp = mountpoint_for(settings, remote)
+    if is_mounted(mp):
+        if probe_mount(mp):
+            raise SettingsError(
+                f"{remote}: {mp} is already mounted and responding — "
+                "refusing to start a second NFS server for it")
+        print(f"{remote}: mount at {mp} is not responding (stale); "
+              "force-unmounting before restart", flush=True)
+        if not unmount(mp, force=True):
+            raise SettingsError(
+                f"{remote}: could not force-unmount the stale mount at {mp}")
+    prepare_mountpoint(settings, remote, dry_run=DRY_RUN)
+    os.makedirs(cache_dir_for(settings), exist_ok=True)
+    cmd = [rclone_bin()] + nfsmount_args(settings, remote)
+    if DRY_RUN:
+        run(cmd)
+        return
+    print(f"{remote}: serving mount at {mp}", flush=True)
+    os.execv(cmd[0], cmd)
+
+
+def cache_size_for(settings, remote: str):
+    cache_root = os.path.join(cache_dir_for(settings), "vfs", remote)
+    total = 0
+    found = False
+    for dirpath, _dirs, files in os.walk(cache_root):
+        found = True
+        for f in files:
+            try:
+                total += os.path.getsize(os.path.join(dirpath, f))
+            except OSError:
+                pass
+    return total if found else None
+
+
+def fmt_bytes(n):
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if n < 1024:
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} TiB"
+
+
+def cmd_status(settings, names):
+    for remote in names:
+        mp = mountpoint_for(settings, remote)
+        state = "MOUNTED " if is_mounted(mp) else "not mounted"
+        agent = "agent: yes" if os.path.exists(plist_path(remote)) else "agent: no"
+        size = cache_size_for(settings, remote)
+        cache = f"cache: {fmt_bytes(size)}" if size is not None else "cache: —"
+        print(f"{remote:>16}  {state:<12} {agent:<11} {cache:<14} {mp}")
+
+
+# ------------------------------------------------------------------ agents
+
+def build_plist(settings, remote: str) -> dict:
+    pw_cmd = os.environ.get("RCLONE_PASSWORD_COMMAND")
+    if pw_cmd is not None and pw_cmd != DEFAULT_PASSWORD_COMMAND:
+        raise SettingsError(
+            "RCLONE_PASSWORD_COMMAND is set to a non-standard value; refusing "
+            "to copy it into a LaunchAgent plist, where it would be stored in "
+            "plaintext. Agents always use the kit's standard macOS Keychain "
+            f"command ({DEFAULT_PASSWORD_COMMAND}). Unset the variable or set "
+            "it to exactly that command.")
+    log_file = os.path.join(log_dir(), f"mount-{remote}.log")
+    return {
+        "Label": label_for(remote),
+        "ProgramArguments": ["/usr/bin/python3",
+                             os.path.join(KIT_ROOT, "bin", "kit-mount"),
+                             "serve", remote, "--rclone", rclone_bin()],
+        "RunAtLoad": True,
+        "KeepAlive": True,
+        "ThrottleInterval": 30,
+        "ExitTimeOut": 60,
+        "EnvironmentVariables": {
+            "RCLONE_PASSWORD_COMMAND": DEFAULT_PASSWORD_COMMAND,
+            # launchd's default PATH lacks Homebrew's bin; serve gets
+            # rclone's absolute path as an argument (above), and this
+            # PATH covers the standard locations of the helper tools
+            # (mount, umount, ls, diskutil) serve shells out to.
+            "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        },
+        "StandardOutPath": log_file,
+        "StandardErrorPath": log_file,
+    }
+
+
+def write_plists(settings, names):
+    if not DRY_RUN:
+        check_rclone_version()
+        ensure_private_dir(log_dir())
+    os.makedirs(launchagents_dir(), exist_ok=True)
+    written = []
+    for remote in names:
+        # The agent path gets the same mountpoint safety check as a
+        # manual start — an agent must never mount over local files.
+        prepare_mountpoint(settings, remote, dry_run=DRY_RUN)
+        path = plist_path(remote)
+        data = plistlib.dumps(build_plist(settings, remote))
+        if DRY_RUN:
+            print(f"  [dry-run] write {path} ({len(data)} bytes)")
+        else:
+            with open(path, "wb") as fh:
+                fh.write(data)
+            # Plists name the Keychain command and the kit layout;
+            # logs can name files. Owner-only.
+            os.chmod(path, 0o600)
+            ensure_private_file(os.path.join(log_dir(), f"mount-{remote}.log"))
+            print(f"  wrote {path}")
+        written.append(path)
+    return written
+
+
+def cmd_agents(settings, names, action):
+    if action == "write":
+        write_plists(settings, names)
+    elif action == "load":
+        if sys.platform != "darwin":
+            raise SettingsError("launchd agents only exist on macOS")
+        written = write_plists(settings, names)
+        domain = f"gui/{os.getuid()}"
+        failures = []
+        for remote, path in zip(names, written):
+            run(["launchctl", "bootout", domain, path])
+            res = run(["launchctl", "bootstrap", domain, path])
+            if res.returncode != 0:
+                failures.append(remote)
+                print(f"{remote}: launchctl bootstrap failed: {res.stderr.strip()}",
+                      file=sys.stderr)
+            else:
+                print(f"{remote}: agent loaded ({label_for(remote)})")
+        if failures:
+            raise SettingsError(f"agent load failed for: {', '.join(failures)}")
+    elif action == "unload":
+        if sys.platform != "darwin":
+            raise SettingsError("launchd agents only exist on macOS")
+        domain = f"gui/{os.getuid()}"
+        for remote in names:
+            path = plist_path(remote)
+            run(["launchctl", "bootout", domain, path])
+            if os.path.exists(path) and not DRY_RUN:
+                os.remove(path)
+            print(f"{remote}: agent unloaded, plist {'(dry-run) kept' if DRY_RUN else 'removed'}")
+
+
+# ------------------------------------------------------------------ main
+
+def main(argv=None):
+    global DRY_RUN, READ_ONLY, RCLONE_BIN
+    ap = argparse.ArgumentParser(prog="kit-mount", description="Sync Kit mount manager")
+    ap.add_argument("--settings", help="path to settings.yaml")
+    ap.add_argument("--dry-run", action="store_true", help="print commands, change nothing")
+    ap.add_argument("--read-only", action="store_true",
+                    help="mount read-only (start/serve smoke tests only)")
+    sub = ap.add_subparsers(dest="cmd")
+    for name in ("start", "status"):
+        p = sub.add_parser(name)
+        p.add_argument("remote", nargs="?", help="one remote (default: all mountable)")
+    p = sub.add_parser("stop")
+    p.add_argument("remote", nargs="?", help="one remote (default: all mountable)")
+    p.add_argument("--force", action="store_true",
+                   help="escalate to a forced unmount if the normal one fails")
+    p = sub.add_parser("serve")
+    p.add_argument("remote", help="the one remote this agent serves")
+    p.add_argument("--rclone", help="absolute path to the rclone binary "
+                                    "(agents pass the path resolved when the "
+                                    "plist was written; launchd's PATH cannot "
+                                    "be trusted to contain it)")
+    p = sub.add_parser("agents")
+    p.add_argument("action", choices=("write", "load", "unload"))
+    p.add_argument("remote", nargs="?", help="one remote (default: all mountable)")
+    args = ap.parse_args(argv)
+    DRY_RUN = args.dry_run
+    READ_ONLY = args.read_only
+    RCLONE_BIN = getattr(args, "rclone", None)
+
+    try:
+        if READ_ONLY and args.cmd == "agents":
+            raise SettingsError("--read-only is for start/serve smoke tests; "
+                                "LaunchAgents always mount read-write")
+        settings = load_settings(settings_path(args.settings))
+        all_names = mountable_remotes(settings)
+        one = getattr(args, "remote", None)
+        names = [one] if one else all_names
+        unknown = [n for n in names if n not in all_names]
+        if unknown:
+            raise SettingsError(f"remote(s) not configured as mountable: {', '.join(unknown)} "
+                                f"(configured: {', '.join(all_names) or 'none'})")
+
+        cmd = args.cmd or "start"
+        if cmd == "start":
+            cmd_start(settings, names)
+        elif cmd == "stop":
+            cmd_stop(settings, names, force=args.force)
+        elif cmd == "status":
+            cmd_status(settings, names)
+        elif cmd == "serve":
+            cmd_serve(settings, names[0])
+        elif cmd == "agents":
+            cmd_agents(settings, names, args.action)
+    except SettingsError as exc:
+        print(f"kit-mount: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,71 @@
+# Rclone Sync Kit — settings template (working draft of the schema)
+#
+# Copy to `settings.yaml` and edit. This is the ONE file a user edits;
+# every script in the kit assembles its behavior from these values.
+# `settings.yaml` itself is git-ignored: it describes YOUR accounts.
+
+# Accounts (rclone remotes). Create them with `rclone config` — the
+# installer walks you through it, including making your own Google
+# OAuth client ID (required; rclone's shared client is being retired)
+# and PUBLISHING the OAuth app (Testing-mode apps get their tokens
+# expired by Google after 7 days).
+remotes:
+  - name: gdrive-personal        # must match the rclone remote name
+    mount: true                  # show it in Finder via the mount layer
+  - name: gdrive-business
+    mount: true
+  - name: onedrive-legacy
+    mount: true
+
+# Mount layer (browse everything; files download on open, evict by age)
+mount:
+  base_dir: "~/Cloud"            # each remote mounts at <base_dir>/<name>
+  cache:
+    mode: full                   # full = opened files are real local copies
+    max_age: 720h                # evict cache files untouched this long (30d)
+    max_size: 20G                # total cache budget; least-recently-used first
+    dir: "~/Library/Caches/SyncKit/rclone"  # explicit cache root (VFS data +
+                                 # the on-disk NFS handle cache live here)
+
+# Offline folders (real local folders kept in step by bisync).
+# PARKED (ADR-005): the kit is mount-only; nothing reads this list.
+# Leave it empty. When/if the bisync layer is revived, an entry
+# looks like:
+# offline_folders:
+#   - local: "~/Documents/Working"
+#     remote: "gdrive-personal:Working"
+#     # per-folder overrides of the safety defaults below are allowed:
+#     # max_delete_percent: 5
+#     # sync_trash: "gdrive-personal:.sync-trash/Working"
+offline_folders: []
+
+# Safety defaults for the PARKED bisync layer (see ADR-002 — the
+# record stays in force, dormant). The mount layer does not use
+# these values; they are kept so a revived Phase 2 starts from the
+# settled spec instead of re-deciding it.
+safety:
+  max_delete_percent: 5          # abort a sync that would delete more than this
+  check_access: true             # require the RCLONE_TEST sentinel on both sides
+  recover: true                  # --recover: self-heal interrupted runs
+  resilient: true                # --resilient: one bad file doesn't kill the run
+  conflict_resolve: newer        # newer copy wins; loser is preserved, suffixed
+  conflict_suffix: ".conflict-{timestamp}"
+
+# Sync-trash: deleted/replaced files land here first, per side.
+# The purger deletes trash (and conflict-loser copies) past retention.
+trash:
+  local_dir: "~/.local/share/synckit/trash"
+  remote_suffix: ".sync-trash"   # folder name appended on each remote
+  retention_days: 30
+
+# Scheduling (launchd) — for the parked sync/purge/doctor jobs;
+# the mount agents are login items and do not use these times.
+schedule:
+  sync_interval_minutes: 15      # bisync cadence for offline folders
+  purge_time: "03:30"            # daily purge of expired trash/conflicts
+  doctor_time: "08:00"           # daily health check + status summary
+
+# Notifications (doctor events a human should hear about)
+notify:
+  macos_notifications: true
+  # email/webhook hooks arrive in a later phase; log-only until then

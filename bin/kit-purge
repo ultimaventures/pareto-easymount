@@ -1,0 +1,30 @@
+#!/bin/sh
+# kit-purge — retention enforcement. SKELETON.
+#
+# *** PARKED (ADR-005) — KNOWN ISSUES — DO NOT RUN / DO NOT TRUST ***
+# Known defect in the draft plan below, found in external review
+# (2026-11): retention by `find -mtime` / `--min-age` measures the
+# FILE's modification time, not when it landed in trash — a year-old
+# file deleted today would be purged tomorrow, defeating the 30-day
+# safety net. True "age since deleted" needs a deletion timestamp
+# (e.g. rclone --suffix with a timestamp) and must be implemented
+# and tested before this runs. The skeleton deletes nothing.
+#
+# Deletes ONLY (whitelist, architecture boundary):
+#   1. files inside configured sync-trash dirs older than retention
+#   2. conflict-loser copies (configured suffix pattern) older than
+#      retention, inside configured offline folders
+# Everything else is out of reach of this script by construction.
+#
+# TODO(phase-3): settings parser; rclone delete --min-age for remote
+# trash; find -mtime for local trash and suffixed losers; dry-run mode
+# is the default until Phase 5 hardening says otherwise.
+
+set -eu
+RETENTION_DAYS="${RETENTION_DAYS:-30}"   # trash.retention_days
+
+echo "kit-purge: skeleton (dry-run only) — retention ${RETENTION_DAYS}d" >&2
+# Planned commands, shown for review, NOT executed by the skeleton:
+#   rclone delete "<remote>:.sync-trash" --min-age "${RETENTION_DAYS}d"
+#   find "$LOCAL_TRASH" -type f -mtime +"$RETENTION_DAYS" -delete
+#   find <offline folders> -name "*conflict-*" -mtime +"$RETENTION_DAYS" -delete

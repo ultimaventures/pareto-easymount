@@ -1,0 +1,35 @@
+#!/bin/sh
+# kit-doctor — health checks, guarded self-healing, plain-language
+# status, notifications. SKELETON.
+#
+# *** PARKED (ADR-005) — KNOWN ISSUES — DO NOT RUN / DO NOT TRUST ***
+# Known defect in the guarded-resync protocol drafted below, found
+# in external review (2026-11): a dry-run --resync rarely "deletes"
+# anything (resync is a union merge), so a max-delete check on its
+# output gives false assurance — the real post-lockout dangers are
+# overwrites and resurrected deleted files. If the doctor is ever
+# built, resync must be notify-only (a human decides), never
+# auto-run on the strength of that dry-run check. The skeleton
+# checks nothing and heals nothing.
+#
+# The doctor notifies; it does not improvise (architecture boundary).
+# Behavior spec: architecture.md, roadmap Phase 3.
+#
+# States it must distinguish per offline folder:
+#   healthy            last bisync ok, listings present
+#   healed             a recoverable failure was fixed automatically
+#   locked             bisync refuses to run (critical-error lockout)
+#   baseline-missing   .lst listings deleted/corrupt -> guarded resync
+#   unknown            anything else -> notify a human, touch nothing
+#
+# Guarded resync protocol (never skipped):
+#   1. run bisync --resync --dry-run
+#   2. if the dry run would delete above max_delete_percent -> ABORT,
+#      notify with the dry-run summary, wait for a human
+#   3. otherwise run the real --resync, log it, notify "healed"
+#
+# TODO(phase-3): state detection, dry-run parsing, notify via
+# osascript, --status renderer.
+
+set -eu
+echo "kit-doctor: skeleton — no checks implemented yet" >&2

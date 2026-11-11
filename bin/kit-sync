@@ -1,0 +1,60 @@
+#!/bin/sh
+# kit-sync — bisync runner for configured offline folders. SKELETON.
+#
+# *** PARKED (ADR-005) — KNOWN ISSUES — DO NOT RUN / DO NOT TRUST ***
+# The bisync layer is parked and this skeleton is NOT safe to flesh
+# out casually or run against real folders. Known defects in the
+# draft below, found in external review (2026-11): the
+# ${CONFLICT_SUFFIX:-...} default misparses in POSIX sh (the {timestamp}
+# suffix is mangled); the remote backup-dir is keyed on the folder
+# basename, so two synced folders with the same basename on one
+# remote share (and overwrite) one trash directory; the RCLONE_TEST
+# sentinel check, the run lock, and the per-folder loop are TODOs,
+# not code. All of these must be fixed and drill-tested before
+# bisync is revived. The script as shipped runs nothing.
+#
+# Assembles the ADR-002 safety stack from settings.yaml in exactly one
+# place, so the flags can never drift between folders. There is NO code
+# path in this kit that runs bisync without this stack.
+#
+# Behavior spec: architecture.md (Safety invariants), ADR-002.
+# TODO(phase-2): settings parser (shared lib), per-folder loop, locking.
+
+set -eu
+
+# --- values read from settings.yaml (defaults shown) ---
+MAX_DELETE_PERCENT="${MAX_DELETE_PERCENT:-5}"      # safety.max_delete_percent
+CONFLICT_SUFFIX="${CONFLICT_SUFFIX:-.conflict-{timestamp}}"
+LOCAL_TRASH="${LOCAL_TRASH:-$HOME/.local/share/synckit/trash}"
+REMOTE_TRASH_SUFFIX="${REMOTE_TRASH_SUFFIX:-.sync-trash}"
+
+run_bisync() {
+  local_path="$1"   # e.g. ~/Documents/Working
+  remote_path="$2"  # e.g. gdrive-personal:Working
+
+  # Refuse to run without the sentinel on either side (invariant 4).
+  # TODO: verify RCLONE_TEST exists locally and on the remote.
+
+  rclone bisync "$local_path" "$remote_path" \
+    --check-access \
+    --recover \
+    --resilient \
+    --max-delete "${MAX_DELETE_PERCENT}%" \
+    --conflict-resolve newer \
+    --conflict-loser pathname \
+    --conflict-suffix "$CONFLICT_SUFFIX" \
+    --backup-dir1 "${LOCAL_TRASH}/$(basename "$local_path")" \
+    --backup-dir2 "${remote_path%%:*}:${REMOTE_TRASH_SUFFIX}/$(basename "$local_path")" \
+    --create-empty-src-dirs \
+    --track-renames \
+    --verbose
+  # NOTE: --max-delete is evaluated before --track-renames in current
+  # rclone (upstream papercut, fix committed 2026-09); a large folder
+  # rename can false-trip the abort until that fix ships. The doctor
+  # treats that specific abort as notify-and-review, not corruption.
+}
+
+# TODO(phase-2): iterate offline_folders from settings; hold the
+# per-user run lock (shlock or mkdir lock) so the scheduler and a
+# manual run can never overlap and corrupt bisync state.
+echo "kit-sync: skeleton — no folders configured in code yet" >&2
