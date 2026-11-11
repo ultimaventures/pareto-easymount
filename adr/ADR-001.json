@@ -1,0 +1,9 @@
+{
+  "id": "ADR-001",
+  "title": "Build on rclone as the sync engine",
+  "date": "2026-11-02",
+  "status": "accepted",
+  "context": "odrive discontinued its consumer tier (free ended 2026-03-31; only an org plan at 200 USD/user/yr remains). Candidates vetted November 2026: Mountain Duck 5 (49 USD one-time, polished, closed source), ExpanDrive (free for personal use, closed source, support is the weak spot), rclone (open source). The owner wants an open, replicable system he can hand to family as a script, and the same toolchain should later back up cloud accounts to the home lab.",
+  "decision": "Build the kit on rclone: nfsmount for the browse layer, bisync for designated offline folders, a wrapper layer (installer, settings, doctor) as the product. Mountain Duck and ExpanDrive remain documented fallbacks for anyone who prefers a commercial tool.",
+  "consequences": "No Apple File Provider placeholders; mount/offline UX must be engineered by the wrapper. Safety for non-technical users must come from the bisync safety stack (ADR-002), not from a vendor. One toolchain spans Mac mounts, offline folders, and future home-lab backups."
+}

@@ -1,0 +1,9 @@
+{
+  "id": "ADR-004",
+  "title": "Version 1 scope: personal, minimal UX, running on the owner's Mac within days",
+  "date": "2026-11-02",
+  "status": "accepted",
+  "context": "Owner ruling 2026-11-02: v1 does not need SyncTray-grade UX; the immediate goal is a working setup on his own personal MacBook in the next couple of days, which requires building faster than a user-friendly v1 would allow. SyncTray remains interesting only as a possible v2 reference.",
+  "decision": "V1 = Phases 0-3 core functionality for a technical user (the owner): hand-edited settings file, scripts run from Terminal, no guided installer, no menu-bar UX. Phase 4 (family installer and UX) is deferred to v2, and SyncTray is a v2 reference only — it does not guide v1 design. ADR-002 safety defaults are NOT deferred: they are core v1 behavior. ADR-003 stands (build fresh); its SyncTray-as-UX-reference clause applies to v2.",
+  "consequences": "Build order compresses to: Phase 0 runbook, mount layer, bisync layer, doctor/purger basics. Family handoff waits for v2. The v1 acceptance test is personal: all of the owner's accounts mounted and his chosen folders syncing safely on his own MacBook."
+}

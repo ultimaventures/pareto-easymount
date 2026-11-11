@@ -1,0 +1,9 @@
+{
+  "id": "ADR-002",
+  "title": "Safety defaults for two-way sync",
+  "date": "2026-11-02",
+  "status": "accepted",
+  "context": "Bisync faithfully mirrors deletions and its own docs warn data loss can result; the kit is explicitly meant to be handed to non-technical family members. Owner rulings 2026-11-02 in the origin chat.",
+  "decision": "Defaults: max-delete 5 percent (per-folder override in the settings file); deletions and replacements always land in per-side sync-trash via backup-dir and are destroyed only by the purger after a 30-day retention window; conflicts resolve newer-wins with the loser preserved as a suffixed copy under the same 30-day expiry; check-access sentinel required; recover and resilient always on; the doctor performs guarded auto-resync (dry-run first, abort and notify above the deletion threshold) so users never do manual bisync cleanup.",
+  "consequences": "Legitimate large reorganizations may trip the 5 percent abort and need a settings override or a reviewed dry-run — accepted as the price of safety. Sync-trash consumes local and cloud quota for up to 30 days. All flags are assembled in exactly one place (kit-sync) so they cannot drift."
+}

@@ -1,0 +1,9 @@
+{
+  "id": "ADR-003",
+  "title": "Build the wrapper fresh; borrow from the launchd project under MIT",
+  "date": "2026-11-02",
+  "status": "accepted",
+  "context": "Evaluation of both upstream codebases recorded in design.md D1 (2026-11-02). rclone-bisync-launchd-macos: MIT, ~2,200 LOC shell, single author, safety stack converges with ADR-002 but config model, read-only doctor, optional backup-dir, and missing mount/purger layers diverge from the kit's spec. SyncTray: MIT, ~52,600 LOC Swift, active but beta and fast-moving; forking it is disproportionate. Owner's own lean matched the evaluation's recommendation.",
+  "decision": "Build the kit's wrapper fresh in this repo, around the kit's own settings schema and safety invariants. Read rclone-bisync-launchd-macos as the reference implementation and lift small patterns or snippets under MIT with attribution where genuinely useful (watcher debounce, shlock guard, sandbox-test pattern). Do not fork either project. SyncTray is the UX reference, and its droppable profile JSON leaves cheap interop open if it matures.",
+  "consequences": "All wrapper code is ours to maintain; no upstream shape is inherited. Phase 2-3 work starts from the skeleton in bin/, informed by the launchd project's templates. Attribution obligations: keep a NOTICE/credits note with any borrowed snippet."
+}
