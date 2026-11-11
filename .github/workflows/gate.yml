@@ -1,0 +1,50 @@
+name: Gate & tests
+
+# Two-tier checks (see tools/ci_checks.py):
+#   HARD: gitleaks (secret formats) + personal-pattern scan of commit
+#         messages and diffs. The personal pattern list is injected from
+#         the GATE_PATTERNS repository secret — it is never in this repo.
+#   SOFT: commit-format and plan-step reminders, posted as warnings.
+# Plus the kit's own test suite.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install gitleaks (pinned; >= 8.30.2 fixes CVE-2026-124039)
+        run: |
+          curl -sL https://github.com/gitleaks/gitleaks/releases/download/v8.30.2/gitleaks_8.30.2_linux_x64.tar.gz -o /tmp/gitleaks.tgz
+          tar -xzf /tmp/gitleaks.tgz -C /tmp gitleaks
+          sudo install /tmp/gitleaks /usr/local/bin/gitleaks
+          gitleaks version
+      - name: Secret scan (full history, redacted)
+        run: gitleaks git --redact --verbose .
+      - name: Personal-pattern + format checks
+        env:
+          GATE_PATTERNS: ${{ secrets.GATE_PATTERNS }}
+        run: |
+          if [ -n "$GATE_PATTERNS" ]; then
+            printf '%s\n' "$GATE_PATTERNS" > /tmp/gate-patterns.txt
+            export GATE_PATTERNS_FILE=/tmp/gate-patterns.txt
+          fi
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            RANGE="origin/${{ github.base_ref }}..HEAD"
+          else
+            RANGE="${{ github.event.before }}..HEAD"
+          fi
+          # Exits 1 only on hard pattern failures; format/plan items are
+          # warnings and never fail the job.
+          python3 tools/ci_checks.py --range "$RANGE"
+      - name: Kit tests
+        run: python3 tests/test_kit.py

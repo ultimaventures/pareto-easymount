@@ -1,0 +1,9 @@
+#!/bin/sh
+# Sample pre-push hook: run the repo's message/pattern checks locally.
+# Install: cp tools/pre-push.sample .git/hooks/pre-push && chmod +x it.
+# Set GATE_PATTERNS_FILE to your LOCAL pattern list (never committed).
+set -e
+repo_root=$(git rev-parse --show-toplevel)
+range="origin/main..HEAD"
+git rev-parse --verify -q origin/main >/dev/null 2>&1 || range="HEAD~1..HEAD"
+python3 "$repo_root/tools/ci_checks.py" --repo "$repo_root" --range "$range"
