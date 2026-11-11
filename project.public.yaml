@@ -1,0 +1,18 @@
+# Public project descriptor — the ONLY project-state file in this repo.
+# It carries publishable facts about the project. The maintainer's private
+# project state (full project file, activity log, dashboards) lives outside
+# this repository and is never used to build anything here.
+# The dashboard renderer (tools/render_dashboard.py) reads this file, the
+# commit log, adr/, and PLAN.md — nothing else.
+project_id: rclone-sync-kit
+name: Rclone Sync Kit (working title)
+status: pre-alpha
+summary: >-
+  An open, user-agnostic replacement for odrive built on rclone: many cloud
+  accounts (5+ Google Drives, OneDrive, any rclone backend) on one Mac via
+  nfsmount with an odrive-style VFS cache — files unopened for 30 days leave
+  the computer and stay in the cloud — driven by one settings file.
+  Mount-only by decision (ADR-005): the bisync offline layer is parked
+  pending real-use evidence, and its safety model (ADR-002) stays dormant
+  in reserve.
+tagline: Many cloud drives on one Mac, odrive-style, on top of rclone.
