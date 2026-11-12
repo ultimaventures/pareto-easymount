@@ -1,8 +1,7 @@
 name: Dashboard
 
-# Regenerates the public status dashboard from THIS repo only (commit log,
-# adr/, PLAN.md, project.public.yaml) and publishes it to GitHub Pages.
-# Requires: repo Settings -> Pages -> Source = "GitHub Actions" (one-time).
+# Thin caller — all logic lives in the tooling repo's reusable workflow.
+# Bump the pinned tooling version deliberately, like any dependency pin.
 
 on:
   push:
@@ -11,7 +10,6 @@ on:
       - "adr/**"
       - "PLAN.md"
       - "project.public.yaml"
-      - "tools/render_dashboard.py"
       - ".github/workflows/dashboard.yml"
   workflow_dispatch:
 
@@ -25,19 +23,5 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build-and-deploy:
-    runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0 # the activity feed IS the commit log
-      - name: Render dashboard
-        run: python3 tools/render_dashboard.py --repo . --out-dir _site
-      - uses: actions/upload-pages-artifact@v3
-        with:
-          path: _site
-      - id: deploy
-        uses: actions/deploy-pages@v4
+  dashboard:
+    uses: ultimaventures/repo-tooling/.github/workflows/dashboard.yml@v0.1.0

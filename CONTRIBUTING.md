@@ -35,9 +35,10 @@ Personal configuration (`settings.yaml`, `rclone.conf`) is git-ignored by
 design: the repo ships `config/settings.example.yaml`, and your real file
 never leaves your machine.
 
-## Local pre-push (optional)
+## Local pre-push
 
-    cp tools/pre-push.sample .git/hooks/pre-push && chmod +x .git/hooks/pre-push
+Installed by `repo-kit` (from the repo-tooling repo). The hook runs the
+same checks as CI — plus gitleaks, if installed — before anything leaves
+your machine. Point it at your private pattern list (never committed):
+
     export GATE_PATTERNS_FILE=/path/to/your/local/patterns-ongoing.txt
-
-This runs the same message checks before anything leaves your machine.
