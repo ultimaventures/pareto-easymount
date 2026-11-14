@@ -1,4 +1,4 @@
-# Roadmap — Rclone Sync Kit (working title)
+# Roadmap — Pareto EasyMount Kit for Rclone
 
 Phases in dependency order. The state file (project.yaml) is what is
 actually next; this doc is the plan those steps promote from.

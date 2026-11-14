@@ -5,7 +5,7 @@ repeat. Decisions live in the ADR records; decisions WAITING live in
 project.yaml's queue — neither is duplicated here.
 -->
 
-# Rclone Sync Kit (working title) — the Compass
+# Pareto EasyMount Kit for Rclone — the Compass
 
 ## Mission / north star
 

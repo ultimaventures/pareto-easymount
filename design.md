@@ -1,4 +1,4 @@
-# Design notes — Rclone Sync Kit (working title)
+# Design notes — Pareto EasyMount Kit for Rclone
 
 Unsettled thinking, statused per entry. When an entry settles, it
 becomes an ADR and this entry is marked adopted with the ADR id.

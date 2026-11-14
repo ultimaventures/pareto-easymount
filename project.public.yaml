@@ -4,8 +4,8 @@
 # this repository and is never used to build anything here.
 # The dashboard renderer (tools/render_dashboard.py) reads this file, the
 # commit log, adr/, and PLAN.md — nothing else.
-project_id: rclone-sync-kit
-name: Rclone Sync Kit (working title)
+project_id: pareto-easymount
+name: Pareto EasyMount Kit for Rclone
 status: pre-alpha
 summary: >-
   An open, user-agnostic replacement for odrive built on rclone: many cloud

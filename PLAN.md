@@ -29,8 +29,6 @@ commit as the work itself**:
 These are tracked here until they are decided; a decision lands as an ADR
 in `adr/` and is removed from this list in the same commit.
 
-- [ ] dec-2 · Public name and license for sharing the kit (working title
-  only so far; needed before any public repo or family handoff)
 - [ ] dec-3 · Doctor notification channel for v1 (lean: macOS native
   notifications plus `kit-doctor --status`)
 - [ ] dec-4 · Public release model: shared OAuth client only,

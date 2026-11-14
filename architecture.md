@@ -1,4 +1,4 @@
-# Architecture — Rclone Sync Kit (working title)
+# Architecture — Pareto EasyMount Kit for Rclone
 
 Structure truth: components, boundaries, and the safety invariants
 every component must preserve. Settled choices live in adr/; this
