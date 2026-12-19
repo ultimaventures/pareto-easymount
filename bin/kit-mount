@@ -21,11 +21,17 @@ Modes:
   kit-mount serve NAME       internal: the LaunchAgent entry point.
                              Prepares the mountpoint (same non-empty
                              safety check as start), force-unmounts
-                             a mount that is in the mount table but
-                             no longer responding (stale — its
-                             rclone died), then execs rclone in the
-                             foreground so launchd supervises rclone
-                             itself.
+                             a stale mount, then supervises rclone in
+                             the foreground. If the remote cannot be
+                             listed at startup (the cold-offline
+                             reboot case), it mounts the already
+                             cached files read-only at the same
+                             mountpoint and swaps back to the real
+                             mount when the remote answers again.
+  kit-mount offline-cache ACTION [NAME]
+                             manually start/stop/status the read-only
+                             cached-files view at
+                             <base_dir>/<name>-offline-cache
   kit-mount agents write     render LaunchAgent plists from settings
                              (mountpoints are prepared/checked too)
   kit-mount agents load      write + load them (login mounts,
@@ -81,6 +87,7 @@ import os
 import plistlib
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -156,24 +163,45 @@ def cache_dir_for(settings) -> str:
     return os.path.realpath(expand(settings["mount"]["cache"]["dir"]))
 
 
+def cache_tree_for(settings, remote: str) -> str:
+    return os.path.join(cache_dir_for(settings), "vfs", remote)
+
+
+def offline_mountpoint_for(settings, remote: str) -> str:
+    return os.path.realpath(os.path.join(
+        expand(settings["mount"]["base_dir"]), f"{remote}-offline-cache"))
+
+
 # ------------------------------------------------------------------ shell
 
 DRY_RUN = False
 READ_ONLY = False
 
 
-def run(cmd, check=False, timeout=None):
+def run(cmd, check=False, timeout=None, capture=True, stdout=None,
+        stderr=None):
     """Run a command and return its CompletedProcess. Never raises for
     a non-zero exit (callers decide what a failure means and report it
-    in their own words); a missing executable becomes returncode 127."""
+    in their own words); a missing executable becomes returncode 127.
+
+    capture=False is for daemonising commands: the long-lived child
+    inherits stdout/stderr, so captured pipes would not reach EOF
+    until the daemon exits and subprocess.run would wait that long.
+    Those callers redirect output to a file and close stdin, so a
+    hidden prompt fails fast instead of hanging the terminal."""
     printable = " ".join(cmd)
     if DRY_RUN:
         print(f"  [dry-run] {printable}")
         return subprocess.CompletedProcess(cmd, 0, "", "")
     print(f"  $ {printable}")
     try:
-        return subprocess.run(cmd, check=False, text=True, capture_output=True,
-                              timeout=timeout)
+        if capture:
+            return subprocess.run(cmd, check=False, text=True,
+                                  capture_output=True, timeout=timeout)
+        res = subprocess.run(cmd, check=False, text=True,
+                             stdin=subprocess.DEVNULL, stdout=stdout,
+                             stderr=stderr, timeout=timeout)
+        return subprocess.CompletedProcess(cmd, res.returncode, "", "")
     except FileNotFoundError:
         return subprocess.CompletedProcess(cmd, 127, "", f"{cmd[0]}: not found")
     except subprocess.TimeoutExpired:
@@ -184,24 +212,48 @@ def is_mounted(path: str) -> bool:
     """True if `path` is a mountpoint in the system mount table.
 
     Matches the mount output for this exact mountpoint
-    (" on <path> (") instead of parsing every line into a path:
-    blind parsing truncates any mountpoint that itself contains
-    " (" (e.g. a base folder named "Cloud (old)"), while an exact
-    substring match has no such failure mode.
+    (" on <path> (") instead of blindly parsing every line into a
+    path: blind parsing truncates any mountpoint that itself
+    contains " (" (e.g. a base folder named "Cloud (old)"), while
+    an exact substring match has no such failure mode. As a second
+    pass, candidate mountpoints are compared by realpath so a mount
+    table entry reached through a symlinked prefix (macOS /var ->
+    /private/var is the classic case) still counts as the same
+    mountpoint. The comparison is casefolded because macOS APFS is
+    usually case-insensitive: settings may say ~/Cloud while the
+    mount table reports the on-disk folder case, ~/cloud.
     """
     try:
         out = subprocess.run(["mount"], capture_output=True, text=True).stdout
     except FileNotFoundError:
         return False
     needle = f" on {path} ("
-    return any(needle in line for line in out.splitlines())
+    target = os.path.realpath(path)
+    for line in out.splitlines():
+        if needle in line:
+            return True
+        for suffix in line.split(" on ")[1:]:
+            candidate = suffix.rsplit(" (", 1)[0]
+            if os.path.realpath(candidate).casefold() == target.casefold():
+                return True
+    return False
 
 
-def directory_entries(path: str, timeout=PROBE_TIMEOUT):
+def probe_timeout_seconds() -> float:
+    try:
+        return max(0.1, float(os.environ.get("SYNCKIT_PROBE_TIMEOUT",
+                                             PROBE_TIMEOUT)))
+    except ValueError:
+        return float(PROBE_TIMEOUT)
+
+
+def directory_entries(path: str, timeout=None):
     """List a directory with a hard timeout. A stale NFS mount can
     block a plain os.listdir() indefinitely; going through `ls` in a
     subprocess keeps the hang in the child, where the timeout kills
     it, and turns it into a SettingsError the caller can act on."""
+    if timeout is None:
+        timeout = probe_timeout_seconds()
     ls = shutil.which("ls")
     if not ls:
         return os.listdir(path)
@@ -246,7 +298,7 @@ def probe_mount(path: str) -> bool:
 
     worker = threading.Thread(target=_check, daemon=True)
     worker.start()
-    worker.join(PROBE_TIMEOUT + 2)
+    worker.join(probe_timeout_seconds() + 2)
     if worker.is_alive():
         return False
     return result[0]
@@ -333,22 +385,38 @@ def nfsmount_args(settings, remote: str):
         "--vfs-cache-max-size", str(cache["max_size"]),
         "--cache-dir", cache_dir_for(settings),
         "--nfs-cache-type", "disk",
+        "--dir-cache-time", str(settings["mount"]["dir_cache_time"]),
+        "--poll-interval", str(settings["mount"]["poll_interval"]),
     ]
     if READ_ONLY:
         args.append("--read-only")
     return args
 
 
-def prepare_mountpoint(settings, remote: str, dry_run=False):
+def prepare_mountpoint(settings, remote: str, dry_run=False, mp=None):
     """Create the mountpoint if needed and prove it is safe to mount
     over: an existing mount is left alone; an existing real directory
     must be empty (checked with a bounded listing), so a mount can
     never silently hide local files."""
-    mp = mountpoint_for(settings, remote)
+    if mp is None:
+        mp = mountpoint_for(settings, remote)
     if is_mounted(mp):
         return mp, False
     if os.path.isdir(mp):
-        if directory_entries(mp):
+        try:
+            entries = directory_entries(mp)
+        except SettingsError as exc:
+            if str(exc).startswith("timed out"):
+                raise SettingsError(
+                    f"{remote}: timed out after {probe_timeout_seconds():g}s "
+                    f"listing mountpoint {mp} before start. It is not in "
+                    "the mount table, so this is not a healthy mounted "
+                    "Drive listing slowly; it looks like a stale/wedged "
+                    f"mountpoint. Check 'kit-mount status', then recover "
+                    f"with 'kit-mount stop {remote} --force' and start again."
+                ) from exc
+            raise
+        if entries:
             raise SettingsError(
                 f"refusing to mount over non-empty directory {mp} — it is not a "
                 "current mount and hiding its contents under a mount could mask "
@@ -364,20 +432,72 @@ def prepare_mountpoint(settings, remote: str, dry_run=False):
     return mp, True
 
 
-def unmount(mp: str, force=False) -> bool:
+def unmount_timeout_seconds() -> float:
+    try:
+        return max(0.1, float(os.environ.get("SYNCKIT_UNMOUNT_TIMEOUT", 15)))
+    except ValueError:
+        return 15.0
+
+
+def _unmount_steps(mp: str, force=False,
+                   force_even_if_unlisted=False) -> bool:
     """Unmount, escalating only as far as asked. Returns True when the
-    path is out of the mount table afterwards."""
+    path is out of the mount table afterwards.
+
+    force_even_if_unlisted covers the wedged-mountpoint case found in
+    ns-4: the path is absent from the mount table, yet listing it
+    hangs, so the recovery command must still attempt a force
+    unmount by path instead of declaring success without acting."""
+    timeout = unmount_timeout_seconds()
     if not is_mounted(mp):
-        return True
-    res = run(["umount", mp])
+        if not force_even_if_unlisted:
+            return True
+        res = run(["umount", "-f", mp], timeout=timeout)
+        if res.returncode != 0 and sys.platform == "darwin":
+            res = run(["diskutil", "unmount", "force", mp], timeout=timeout)
+        if res.returncode == 0:
+            return True
+        try:
+            directory_entries(mp)
+            return True
+        except SettingsError:
+            return False
+    res = run(["umount", mp], timeout=timeout)
     if res.returncode != 0 and sys.platform == "darwin":
-        res = run(["diskutil", "unmount", mp])
+        res = run(["diskutil", "unmount", mp], timeout=timeout)
     if res.returncode != 0 and force:
         print(f"  normal unmount failed; forcing unmount of {mp}")
-        res = run(["umount", "-f", mp])
+        res = run(["umount", "-f", mp], timeout=timeout)
         if res.returncode != 0 and sys.platform == "darwin":
-            res = run(["diskutil", "unmount", "force", mp])
+            res = run(["diskutil", "unmount", "force", mp], timeout=timeout)
     return not is_mounted(mp)
+
+
+def unmount(mp: str, force=False, force_even_if_unlisted=False) -> bool:
+    """Bounded unmount: run the escalation steps in a daemon thread
+    and abandon it if the caller wait expires. A umount/diskutil
+    process stuck in uninterruptible NFS sleep may not die when
+    subprocess.run's timeout kills it, so the timeout alone cannot
+    guarantee serve recovery makes progress."""
+    if DRY_RUN:
+        return _unmount_steps(mp, force=force,
+                              force_even_if_unlisted=force_even_if_unlisted)
+    result = [False]
+
+    def _run():
+        result[0] = _unmount_steps(
+            mp, force=force,
+            force_even_if_unlisted=force_even_if_unlisted)
+
+    worker = threading.Thread(target=_run, daemon=True)
+    worker.start()
+    worker.join(unmount_timeout_seconds() * 4 + 2)
+    if worker.is_alive():
+        print(f"  unmount of {mp} did not finish within "
+              f"{unmount_timeout_seconds() * 4 + 2:g}s; abandoning wait",
+              file=sys.stderr)
+        return False
+    return result[0]
 
 
 def cmd_start(settings, names):
@@ -397,10 +517,22 @@ def cmd_start(settings, names):
             "--log-file", log_file, "--daemon",
         ]
         print(f"{remote}: mounting at {mp} (log: {log_file})")
-        res = run(cmd)
+        if DRY_RUN:
+            res = run(cmd)
+        else:
+            # Do not capture rclone's pipes here: --daemon forks the
+            # NFS server, which inherits them and keeps them open for
+            # the life of the mount. Redirect to the mount log and
+            # close stdin so start returns on success and a missing
+            # Keychain unlock fails fast instead of prompting invisibly.
+            with open(log_file, "a") as log:
+                res = run(cmd, capture=False, stdout=log,
+                          stderr=subprocess.STDOUT)
         if res.returncode != 0:
             failures.append(remote)
-            print(f"{remote}: rclone exited {res.returncode}: {res.stderr.strip()}",
+            detail = res.stderr.strip()
+            suffix = f": {detail}" if detail else f" — see {log_file}"
+            print(f"{remote}: rclone exited {res.returncode}{suffix}",
                   file=sys.stderr)
         elif not DRY_RUN and not wait_for_mount(mp):
             failures.append(remote)
@@ -418,7 +550,18 @@ def cmd_stop(settings, names, force=False):
     for remote in names:
         mp = mountpoint_for(settings, remote)
         if not is_mounted(mp):
-            print(f"{remote}: not mounted")
+            if force:
+                print(f"{remote}: not in mount table; attempting "
+                      f"force-unmount of stale mountpoint {mp}")
+                if unmount(mp, force=True, force_even_if_unlisted=True):
+                    print(f"{remote}: force-unmount recovery complete")
+                else:
+                    failures.append(remote)
+                    print(f"{remote}: force-unmount did not clear {mp}; "
+                          f"try 'diskutil unmount force {mp}' manually",
+                          file=sys.stderr)
+            else:
+                print(f"{remote}: not mounted")
             continue
         print(f"{remote}: unmounting {mp}")
         if unmount(mp, force=force):
@@ -434,10 +577,92 @@ def cmd_stop(settings, names, force=False):
         raise SettingsError(f"unmount failed for: {', '.join(failures)}")
 
 
+def _env_seconds(name, default):
+    try:
+        return max(0.1, float(os.environ.get(name, default)))
+    except ValueError:
+        return float(default)
+
+
+def _stop_child(child, mp):
+    if child.poll() is None:
+        child.terminate()
+        try:
+            child.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait(timeout=10)
+    if is_mounted(mp):
+        unmount(mp, force=True)
+
+
+def _wait_healthy(child, mp, timeout):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if child.poll() is not None:
+            return False
+        if is_mounted(mp) and probe_mount(mp):
+            return True
+        time.sleep(0.25)
+    return child.poll() is None and is_mounted(mp) and probe_mount(mp)
+
+
+def _remote_reachable(remote):
+    try:
+        res = subprocess.run(
+            [rclone_bin(), "lsd", f"{remote}:", "--max-depth", "1"],
+            capture_output=True, text=True, timeout=15,
+            stdin=subprocess.DEVNULL)
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return False
+    return res.returncode == 0
+
+
+def offline_cache_args(settings, remote, mp):
+    return [rclone_bin(), "nfsmount", cache_tree_for(settings, remote), mp,
+            "--read-only", "--nfs-cache-type", "disk",
+            "--cache-dir", cache_dir_for(settings)]
+
+
+def _serve_offline_cache(settings, remote, mp):
+    """Mount cached bytes read-only at mp until the remote answers.
+    Returns True when it is time to retry the real mount."""
+    cache_tree = cache_tree_for(settings, remote)
+    if not os.path.isdir(cache_tree):
+        return False
+    prepare_mountpoint(settings, remote, mp=mp)
+    cmd = offline_cache_args(settings, remote, mp)
+    print(f"{remote}: remote not listable at startup; serving cached "
+          f"files read-only at {mp}", flush=True)
+    child = subprocess.Popen(cmd, stdin=subprocess.DEVNULL)
+    try:
+        if not _wait_healthy(child, mp, _env_seconds(
+                "SYNCKIT_SERVE_HEALTH_TIMEOUT", 20)):
+            print(f"{remote}: offline cache mount did not become healthy",
+                  file=sys.stderr, flush=True)
+            _stop_child(child, mp)
+            return False
+        poll = _env_seconds("SYNCKIT_OFFLINE_POLL", 30)
+        while child.poll() is None:
+            time.sleep(poll)
+            if _remote_reachable(remote):
+                print(f"{remote}: remote reachable again; swapping "
+                      "offline cache for the real mount", flush=True)
+                _stop_child(child, mp)
+                return True
+        return False
+    except KeyboardInterrupt:
+        _stop_child(child, mp)
+        raise
+
+
 def cmd_serve(settings, remote: str):
-    """LaunchAgent entry point: recover a stale mount if needed, run
-    the same mountpoint safety check as `start`, then exec rclone in
-    the foreground (launchd ends up supervising rclone itself)."""
+    """LaunchAgent entry point: recover a stale mount if needed, then
+    supervise the real mount. A startup listing failure is the
+    cold-offline case: rclone's directory cache is in memory, so a
+    rebooted offline machine cannot list the remote even though file
+    bytes are cached. Serve those bytes read-only at the same
+    mountpoint until the remote answers, then swap back."""
     mp = mountpoint_for(settings, remote)
     if is_mounted(mp):
         if probe_mount(mp):
@@ -454,10 +679,86 @@ def cmd_serve(settings, remote: str):
     cmd = [rclone_bin()] + nfsmount_args(settings, remote)
     if DRY_RUN:
         run(cmd)
+        if settings["mount"]["offline_cache_fallback"]:
+            run(offline_cache_args(settings, remote, mp))
         return
-    print(f"{remote}: serving mount at {mp}", flush=True)
-    os.execv(cmd[0], cmd)
+    while True:
+        print(f"{remote}: serving mount at {mp}", flush=True)
+        child = subprocess.Popen(cmd, stdin=subprocess.DEVNULL)
+        try:
+            healthy = _wait_healthy(child, mp, _env_seconds(
+                "SYNCKIT_SERVE_HEALTH_TIMEOUT", 20))
+            if healthy:
+                returncode = child.wait()
+                if is_mounted(mp):
+                    unmount(mp, force=True)
+                if returncode:
+                    raise SettingsError(
+                        f"{remote}: rclone exited {returncode}")
+                return
+            if child.poll() == 0:
+                return
+            print(f"{remote}: real mount did not become healthy at startup",
+                  file=sys.stderr, flush=True)
+            _stop_child(child, mp)
+        except KeyboardInterrupt:
+            _stop_child(child, mp)
+            raise
+        if not settings["mount"]["offline_cache_fallback"]:
+            raise SettingsError(f"{remote}: mount failed at startup")
+        if not _serve_offline_cache(settings, remote, mp):
+            raise SettingsError(
+                f"{remote}: mount failed and no usable offline cache "
+                f"at {cache_tree_for(settings, remote)}")
 
+
+def cmd_offline_cache(settings, names, action):
+    failures = []
+    for remote in names:
+        mp = offline_mountpoint_for(settings, remote)
+        if action == "status":
+            state = "MOUNTED" if is_mounted(mp) else "not mounted"
+            print(f"{remote:>16}  offline-cache {state:<12} {mp}")
+            continue
+        if action == "stop":
+            if is_mounted(mp):
+                print(f"{remote}: unmounting offline cache {mp}")
+                if not unmount(mp, force=True):
+                    failures.append(remote)
+            else:
+                print(f"{remote}: offline cache not mounted")
+            continue
+        cache_tree = cache_tree_for(settings, remote)
+        if not os.path.isdir(cache_tree):
+            failures.append(remote)
+            print(f"{remote}: no cached files at {cache_tree}",
+                  file=sys.stderr)
+            continue
+        _mp, fresh = prepare_mountpoint(settings, remote,
+                                        dry_run=DRY_RUN, mp=mp)
+        if not fresh:
+            print(f"{remote}: offline cache already mounted at {mp}")
+            continue
+        log_file = os.path.join(log_dir(), f"offline-cache-{remote}.log")
+        if not DRY_RUN:
+            ensure_private_dir(log_dir())
+            ensure_private_file(log_file)
+        cmd = offline_cache_args(settings, remote, mp) + [
+            "--log-file", log_file, "--daemon"]
+        print(f"{remote}: mounting cached files read-only at {mp}")
+        if DRY_RUN:
+            res = run(cmd)
+        else:
+            with open(log_file, "a") as log:
+                res = run(cmd, capture=False, stdout=log,
+                          stderr=subprocess.STDOUT)
+        if res.returncode != 0 or (not DRY_RUN and not wait_for_mount(mp)):
+            failures.append(remote)
+            print(f"{remote}: offline cache mount failed — see {log_file}",
+                  file=sys.stderr)
+    if failures:
+        raise SettingsError(
+            f"offline cache failed for: {', '.join(failures)}")
 
 def cache_size_for(settings, remote: str):
     cache_root = os.path.join(cache_dir_for(settings), "vfs", remote)
@@ -609,6 +910,9 @@ def main(argv=None):
     p = sub.add_parser("agents")
     p.add_argument("action", choices=("write", "load", "unload"))
     p.add_argument("remote", nargs="?", help="one remote (default: all mountable)")
+    p = sub.add_parser("offline-cache")
+    p.add_argument("action", choices=("start", "stop", "status"))
+    p.add_argument("remote", nargs="?", help="one remote (default: all mountable)")
     args = ap.parse_args(argv)
     DRY_RUN = args.dry_run
     READ_ONLY = args.read_only
@@ -638,6 +942,8 @@ def main(argv=None):
             cmd_serve(settings, names[0])
         elif cmd == "agents":
             cmd_agents(settings, names, args.action)
+        elif cmd == "offline-cache":
+            cmd_offline_cache(settings, names, args.action)
     except SettingsError as exc:
         print(f"kit-mount: {exc}", file=sys.stderr)
         return 2

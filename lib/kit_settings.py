@@ -23,6 +23,9 @@ DEFAULTS = {
     "remotes": [],
     "mount": {
         "base_dir": "~/Cloud",
+        "dir_cache_time": "1000h",
+        "poll_interval": "15s",
+        "offline_cache_fallback": True,
         "cache": {"mode": "full", "max_age": "720h", "max_size": "20G",
                   "dir": "~/Library/Caches/SyncKit/rclone"},
     },
@@ -200,7 +203,8 @@ _CLOCK_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
 
 _TOP_KEYS = {"remotes", "mount", "offline_folders", "safety", "trash", "schedule", "notify"}
 _REMOTE_KEYS = {"name", "mount"}
-_MOUNT_KEYS = {"base_dir", "cache"}
+_MOUNT_KEYS = {"base_dir", "dir_cache_time", "poll_interval",
+               "offline_cache_fallback", "cache"}
 _CACHE_KEYS = {"mode", "max_age", "max_size", "dir"}
 _OFFLINE_KEYS = {"local", "remote", "max_delete_percent", "sync_trash"}
 _SAFETY_KEYS = {"max_delete_percent", "check_access", "recover", "resilient",
@@ -305,6 +309,13 @@ def _validate(s: dict, path: str) -> None:
     _check_keys(s["mount"], _MOUNT_KEYS, path, "mount")
     _require_string(s["mount"]["base_dir"], path, "mount.base_dir")
     base_expanded = _expanded_absolute(s["mount"]["base_dir"], path, "mount.base_dir")
+    for key in ("dir_cache_time", "poll_interval"):
+        value = s["mount"][key]
+        if not isinstance(value, str) or not _DURATION_RE.fullmatch(value):
+            _fail(path, f"mount.{key} must be an rclone duration like "
+                        f"'1000h' or '15s', got {value!r}")
+    _require_bool(s["mount"]["offline_cache_fallback"], path,
+                  "mount.offline_cache_fallback")
     cache = s["mount"]["cache"]
     _check_keys(cache, _CACHE_KEYS, path, "mount.cache")
     if cache["mode"] not in ("full", "writes", "minimal", "off"):

@@ -31,6 +31,14 @@ the two behaviors that made odrive worth having:
 No kernel extensions, no weakening macOS security settings (mounts
 use rclone's built-in NFS server), no account caps, no subscription.
 
+If you only use Google Drive and have four or fewer Google accounts,
+use Google Drive for desktop instead: it is more polished, streams or
+mirrors, and handles offline edits for pinned/mirrored files. This kit
+is for more accounts, multiple providers, or rclone-specific control.
+Going offline without rebooting keeps the live mount editable for
+cached/new files; rebooting offline serves cached files read-only at
+the same folder until the remote answers again.
+
 ## Status
 
 **Pre-alpha — mount layer built, not yet Mac-verified.** The
