@@ -26,3 +26,4 @@ jobs:
       - uses: actions/checkout@v4
       - name: Kit tests
         run: python3 tests/test_kit.py
+persist-credentials: false
