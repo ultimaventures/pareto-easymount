@@ -20,6 +20,9 @@ remotes:
 # Mount layer (browse everything; files download on open, evict by age)
 mount:
   base_dir: "~/Cloud"            # each remote mounts at <base_dir>/<name>
+  dir_cache_time: 1000h          # listings survive offline while mount stays up
+  poll_interval: 15s             # change polling keeps long listing cache fresh
+  offline_cache_fallback: true   # cold offline: cached files read-only at same folder
   cache:
     mode: full                   # full = opened files are real local copies
     max_age: 720h                # evict cache files untouched this long (30d)

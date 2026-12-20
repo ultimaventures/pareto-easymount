@@ -33,13 +33,13 @@ DEFAULT_PW_CMD = "/usr/bin/security find-generic-password -a rclone -s rclone.co
 
 FIXTURE_SETTINGS = """\
 remotes:
-  - name: gdrive-personal
+  - name: gdrive-trees
     mount: true
-  - name: gdrive-business
+  - name: gdrive-sci
     mount: true
-  - name: gdrive-work
+  - name: gdrive-homeaway
     mount: true
-  - name: gdrive-family
+  - name: gdrive-schultz
     mount: true
 
 mount:
@@ -68,7 +68,8 @@ class ParserTests(unittest.TestCase):
     def test_example_file(self):
         s = load_settings(EXAMPLE)
         self.assertEqual([r["name"] for r in s["remotes"]],
-                         ["gdrive-personal", "gdrive-business", "onedrive-legacy"])
+                         ["gdrive-personal", "gdrive-business", "onedrive-legacy",
+                          ])
         self.assertEqual(s["mount"]["cache"]["max_age"], "720h")
         self.assertEqual(s["mount"]["cache"]["dir"], "~/Library/Caches/SyncKit/rclone")
         self.assertEqual(s["safety"]["max_delete_percent"], 5)
@@ -80,7 +81,7 @@ class ParserTests(unittest.TestCase):
     def test_instance_shaped_fixture(self):
         s = load_text(FIXTURE_SETTINGS)
         self.assertEqual([r["name"] for r in s["remotes"]],
-                         ["gdrive-personal", "gdrive-business", "gdrive-work", "gdrive-family"])
+                         ["gdrive-trees", "gdrive-sci", "gdrive-homeaway", "gdrive-schultz"])
         self.assertEqual(s["offline_folders"], [])
 
     def test_defaults_merge_and_scalar_types(self):
@@ -169,7 +170,11 @@ class ParserTests(unittest.TestCase):
 
 class CliTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="synckit-test-")
+        # realpath: macOS temp dirs live under /var, a symlink to
+        # /private/var. The kit canonicalises mountpoints, so the
+        # fixture must too or stub mount lines and argv assertions
+        # disagree with the kit by that one symlink prefix.
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="synckit-test-"))
         self.home = os.path.join(self.tmp, "home")
         self.bindir = os.path.join(self.tmp, "bin")
         os.makedirs(self.home)
@@ -203,20 +208,33 @@ class CliTests(unittest.TestCase):
         return path
 
     def test_dry_run_start_prints_full_command(self):
-        res = self.cli("--dry-run", "start", "gdrive-personal")
+        res = self.cli("--dry-run", "start", "gdrive-trees")
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertIn("nfsmount gdrive-personal:", res.stdout)
+        self.assertIn("nfsmount gdrive-trees:", res.stdout)
         self.assertIn("--vfs-cache-mode full", res.stdout)
         self.assertIn("--vfs-cache-max-age 720h", res.stdout)
         self.assertIn("--vfs-cache-max-size 20G", res.stdout)
         self.assertIn("--nfs-cache-type disk", res.stdout)
+        self.assertIn("--dir-cache-time 1000h", res.stdout)
+        self.assertIn("--poll-interval 15s", res.stdout)
         self.assertIn("--cache-dir", res.stdout)
         self.assertIn("SyncKit", res.stdout)
         self.assertIn("--daemon", res.stdout)
         self.assertFalse(os.path.exists(self.record))  # stub never executed
 
+    def test_dry_run_offline_cache_start(self):
+        cache_tree = os.path.join(
+            self.home, "Library", "Caches", "SyncKit", "rclone",
+            "vfs", "gdrive-sci")
+        os.makedirs(cache_tree)
+        res = self.cli("--dry-run", "offline-cache", "start", "gdrive-sci")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn(f"nfsmount {cache_tree}", res.stdout)
+        self.assertIn("gdrive-sci-offline-cache", res.stdout)
+        self.assertIn("--read-only", res.stdout)
+
     def test_dry_run_read_only_start(self):
-        res = self.cli("--dry-run", "--read-only", "start", "gdrive-personal")
+        res = self.cli("--dry-run", "--read-only", "start", "gdrive-trees")
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("--read-only", res.stdout)
 
@@ -233,16 +251,55 @@ class CliTests(unittest.TestCase):
             "if [ \"$1\" = \"version\" ]; then echo \"rclone v1.71.0\"; exit 0; fi\n"
             f"echo \"$@\" >> \"{self.record}\"\n"
             f"printf 'stubserver: on %s (nfs, tcp)\\n' \"$3\" > \"{state}\"\n"))
-        res = self.cli("start", "gdrive-family")
+        res = self.cli("start", "gdrive-schultz")
         self.assertEqual(res.returncode, 0, res.stderr)
         with open(self.record) as fh:
             argv = fh.read()
-        self.assertIn("nfsmount gdrive-family:", argv)
-        self.assertIn(os.path.join(self.home, "Cloud", "gdrive-family"), argv)
+        self.assertIn("nfsmount gdrive-schultz:", argv)
+        self.assertIn(os.path.join(self.home, "Cloud", "gdrive-schultz"), argv)
         # The log file is pre-created owner-only before rclone writes.
         log_file = os.path.join(self.env["SYNCKIT_LOG_DIR"],
-                                "mount-gdrive-family.log")
+                                "mount-gdrive-schultz.log")
         self.assertEqual(stat.S_IMODE(os.stat(log_file).st_mode), 0o600)
+
+    def test_start_returns_when_daemon_child_holds_output(self):
+        # Regression: rclone --daemon forks a long-lived child that
+        # inherits stdout/stderr. If kit-mount captures those pipes,
+        # subprocess.run waits for EOF until the daemon exits, so a
+        # successful start never returns. The stub reproduces that
+        # shape with a background sleep holding the inherited pipes.
+        state = os.path.join(self.tmp, "mount-state.txt")
+        with open(state, "w") as fh:
+            fh.write("")
+        self.write_stub("mount", f"#!/bin/sh\ncat \"{state}\"\n")
+        self.write_stub("rclone", (
+            "#!/bin/sh\n"
+            "if [ \"$1\" = \"version\" ]; then echo \"rclone v1.71.0\"; exit 0; fi\n"
+            f"echo \"$@\" >> \"{self.record}\"\n"
+            f"printf 'stubserver: on %s (nfs, tcp)\\n' \"$3\" > \"{state}\"\n"
+            "(sleep 30) &\n"
+            "exit 0\n"))
+        res = subprocess.run(
+            [sys.executable, KIT_MOUNT, "--settings", self.settings,
+             "start", "gdrive-sci"],
+            env=self.env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_start_mountpoint_listing_timeout_names_recovery(self):
+        # The pre-start safety listing only runs when the mountpoint
+        # is not in the mount table. If that listing wedges, the
+        # error must name the actual remote and recovery command,
+        # not a generic <remote> placeholder.
+        os.makedirs(os.path.join(self.tmp, "home", "Cloud", "gdrive-sci"))
+        self.write_stub("ls", "#!/bin/sh\nsleep 2\n")
+        env = dict(self.env, SYNCKIT_PROBE_TIMEOUT="0.2",
+                   SYNCKIT_MOUNT_WAIT="0.2")
+        res = subprocess.run(
+            [sys.executable, KIT_MOUNT, "--settings", self.settings,
+             "start", "gdrive-sci"],
+            env=env, capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("kit-mount stop gdrive-sci --force", res.stderr)
 
     def test_start_fails_if_mount_never_appears(self):
         # rclone exits 0 (the --daemon spawn succeeded) but no mount
@@ -251,7 +308,7 @@ class CliTests(unittest.TestCase):
         env["SYNCKIT_MOUNT_WAIT"] = "1"
         res = subprocess.run(
             [sys.executable, KIT_MOUNT, "--settings", self.settings,
-             "start", "gdrive-business"],
+             "start", "gdrive-sci"],
             env=env, capture_output=True, text=True)
         self.assertEqual(res.returncode, 2)
         self.assertIn("did not appear", res.stderr)
@@ -261,17 +318,17 @@ class CliTests(unittest.TestCase):
             "#!/bin/sh\n"
             "if [ \"$1\" = \"version\" ]; then echo \"rclone v1.71.0\"; exit 0; fi\n"
             "exit 3\n"))
-        res = self.cli("start", "gdrive-business")
+        res = self.cli("start", "gdrive-sci")
         self.assertEqual(res.returncode, 2)
         self.assertIn("rclone exited 3", res.stderr)
         self.assertNotIn("Traceback", res.stderr)
 
     def test_refuses_to_mount_over_nonempty_dir(self):
-        mp = os.path.join(self.home, "Cloud", "gdrive-business")
+        mp = os.path.join(self.home, "Cloud", "gdrive-sci")
         os.makedirs(mp)
         with open(os.path.join(mp, "important.txt"), "w") as fh:
             fh.write("do not hide me")
-        res = self.cli("start", "gdrive-business")
+        res = self.cli("start", "gdrive-sci")
         self.assertEqual(res.returncode, 2)
         self.assertIn("refusing to mount over non-empty", res.stderr)
 
@@ -279,16 +336,16 @@ class CliTests(unittest.TestCase):
         res = self.cli("agents", "write")
         self.assertEqual(res.returncode, 0, res.stderr)
         path = os.path.join(self.env["SYNCKIT_LAUNCHAGENTS_DIR"],
-                            "com.synckit.mount.gdrive-personal.plist")
+                            "com.synckit.mount.gdrive-trees.plist")
         with open(path, "rb") as fh:
             plist = plistlib.load(fh)
-        self.assertEqual(plist["Label"], "com.synckit.mount.gdrive-personal")
+        self.assertEqual(plist["Label"], "com.synckit.mount.gdrive-trees")
         args = plist["ProgramArguments"]
         self.assertTrue(args[1].endswith("kit-mount"))
         # serve carries rclone's ABSOLUTE path, resolved here where
         # PATH is complete — under launchd, PATH is not (regression:
         # the agent used to crash-loop with "rclone not found").
-        self.assertEqual(args[2:4], ["serve", "gdrive-personal"])
+        self.assertEqual(args[2:4], ["serve", "gdrive-trees"])
         self.assertEqual(args[4], "--rclone")
         self.assertTrue(os.path.isabs(args[5]) and args[5].endswith("rclone"))
         self.assertNotIn("--daemon", args)  # launchd supervises the foreground process
@@ -301,23 +358,23 @@ class CliTests(unittest.TestCase):
         # Plists and logs are owner-only; the log dir is private too.
         self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
         log_file = os.path.join(self.env["SYNCKIT_LOG_DIR"],
-                                "mount-gdrive-personal.log")
+                                "mount-gdrive-trees.log")
         self.assertEqual(stat.S_IMODE(os.stat(log_file).st_mode), 0o600)
         self.assertEqual(
             stat.S_IMODE(os.stat(self.env["SYNCKIT_LOG_DIR"]).st_mode), 0o700)
         # The agent path prepares mountpoints just like `start` does.
-        self.assertTrue(os.path.isdir(os.path.join(self.home, "Cloud", "gdrive-personal")))
+        self.assertTrue(os.path.isdir(os.path.join(self.home, "Cloud", "gdrive-trees")))
 
     def test_agents_write_refuses_nonempty_mountpoint(self):
-        mp = os.path.join(self.home, "Cloud", "gdrive-business")
+        mp = os.path.join(self.home, "Cloud", "gdrive-sci")
         os.makedirs(mp)
         with open(os.path.join(mp, "important.txt"), "w") as fh:
             fh.write("do not hide me")
-        res = self.cli("agents", "write", "gdrive-business")
+        res = self.cli("agents", "write", "gdrive-sci")
         self.assertEqual(res.returncode, 2)
         self.assertIn("refusing to mount over non-empty", res.stderr)
         plist = os.path.join(self.env["SYNCKIT_LAUNCHAGENTS_DIR"],
-                             "com.synckit.mount.gdrive-business.plist")
+                             "com.synckit.mount.gdrive-sci.plist")
         self.assertFalse(os.path.exists(plist))
 
     def test_agents_refuse_nonstandard_password_command(self):
@@ -325,12 +382,12 @@ class CliTests(unittest.TestCase):
         env["RCLONE_PASSWORD_COMMAND"] = "echo hunter2"
         res = subprocess.run(
             [sys.executable, KIT_MOUNT, "--settings", self.settings,
-             "agents", "write", "gdrive-personal"],
+             "agents", "write", "gdrive-trees"],
             env=env, capture_output=True, text=True)
         self.assertEqual(res.returncode, 2)
         self.assertIn("non-standard", res.stderr)
         plist = os.path.join(self.env["SYNCKIT_LAUNCHAGENTS_DIR"],
-                             "com.synckit.mount.gdrive-personal.plist")
+                             "com.synckit.mount.gdrive-trees.plist")
         self.assertFalse(os.path.exists(plist))
 
     def _fake_mount(self, remote):
@@ -344,7 +401,7 @@ class CliTests(unittest.TestCase):
         return mp, state
 
     def test_stop_force_fallback(self):
-        mp, state = self._fake_mount("gdrive-business")
+        mp, state = self._fake_mount("gdrive-sci")
         unmount_record = os.path.join(self.tmp, "umount-argv.txt")
         self.write_stub("umount", (
             "#!/bin/sh\n"
@@ -355,14 +412,52 @@ class CliTests(unittest.TestCase):
             "fi\n"
             "exit 1\n"))
         self.write_stub("diskutil", "#!/bin/sh\nexit 1\n")
-        res = self.cli("stop", "gdrive-business", "--force")
+        res = self.cli("stop", "gdrive-sci", "--force")
         self.assertEqual(res.returncode, 0, res.stderr)
         with open(unmount_record) as fh:
             calls = fh.read()
         self.assertIn(f"-f {mp}", calls)
 
+    def test_stop_force_attempts_unlisted_stale_mountpoint(self):
+        # Regression from ns-4: start reported a wedged mountpoint
+        # listing and told the owner to stop --force, but stop saw
+        # the path absent from the mount table and did nothing.
+        mp = os.path.join(self.home, "Cloud", "gdrive-sci")
+        os.makedirs(mp)
+        unmount_record = os.path.join(self.tmp, "umount-argv.txt")
+        self.write_stub("umount", (
+            "#!/bin/sh\n"
+            f"echo \"$@\" >> \"{unmount_record}\"\n"
+            "if [ \"$1\" = \"-f\" ]; then exit 0; fi\n"
+            "exit 1\n"))
+        self.write_stub("diskutil", "#!/bin/sh\nexit 1\n")
+        res = self.cli("stop", "gdrive-sci", "--force")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        with open(unmount_record) as fh:
+            calls = fh.read()
+        self.assertIn(f"-f {mp}", calls)
+        self.assertIn("force-unmount", res.stdout)
+
+    def test_stop_force_unmount_commands_time_out(self):
+        # Kill-and-recover drill finding: serve can wedge forever if
+        # umount/diskutil hangs on a stale NFS mount. Every unmount
+        # escalation step must be time-bounded.
+        import time
+        self._fake_mount("gdrive-sci")
+        self.write_stub("umount", "#!/bin/sh\nsleep 2\nexit 1\n")
+        self.write_stub("diskutil", "#!/bin/sh\nsleep 2\nexit 1\n")
+        env = dict(self.env, SYNCKIT_UNMOUNT_TIMEOUT="0.2")
+        started = time.monotonic()
+        res = subprocess.run(
+            [sys.executable, KIT_MOUNT, "--settings", self.settings,
+             "stop", "gdrive-sci", "--force"],
+            env=env, capture_output=True, text=True, timeout=15)
+        elapsed = time.monotonic() - started
+        self.assertNotEqual(res.returncode, 0)
+        self.assertLess(elapsed, 1.5)
+
     def test_serve_recovers_stale_mount(self):
-        mp, state = self._fake_mount("gdrive-business")
+        mp, state = self._fake_mount("gdrive-sci")
         unmount_record = os.path.join(self.tmp, "umount-argv.txt")
         self.write_stub("umount", (
             "#!/bin/sh\n"
@@ -383,13 +478,13 @@ class CliTests(unittest.TestCase):
             "  done\n"
             "fi\n"
             "exec /bin/ls \"$@\"\n"))
-        res = self.cli("serve", "gdrive-business")
+        res = self.cli("serve", "gdrive-sci")
         self.assertEqual(res.returncode, 0, res.stderr)
         with open(unmount_record) as fh:
             self.assertIn(f"-f {mp}", fh.read())
         with open(self.record) as fh:
             argv = fh.read()
-        self.assertIn("nfsmount gdrive-business:", argv)
+        self.assertIn("nfsmount gdrive-sci:", argv)
         self.assertIn("--nfs-cache-type disk", argv)
 
     def test_serve_with_rclone_arg_under_launchd_path(self):
@@ -401,11 +496,11 @@ class CliTests(unittest.TestCase):
         env["PATH"] = "/usr/bin:/bin"
         res = subprocess.run(
             [sys.executable, KIT_MOUNT, "--settings", self.settings,
-             "serve", "gdrive-business", "--rclone", stub_rclone],
+             "serve", "gdrive-sci", "--rclone", stub_rclone],
             env=env, capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, res.stderr)
         with open(self.record) as fh:
-            self.assertIn("nfsmount gdrive-business:", fh.read())
+            self.assertIn("nfsmount gdrive-sci:", fh.read())
 
     def test_serve_probe_survives_hanging_ls(self):
         # The stale-mount probe's `ls` hangs in a way killing it
@@ -415,7 +510,7 @@ class CliTests(unittest.TestCase):
         # daemon-thread probe must abandon it (~7s) and still
         # recover the mount.
         import time
-        mp, state = self._fake_mount("gdrive-business")
+        mp, state = self._fake_mount("gdrive-sci")
         unmount_record = os.path.join(self.tmp, "umount-argv.txt")
         self.write_stub("umount", (
             "#!/bin/sh\n"
@@ -435,13 +530,13 @@ class CliTests(unittest.TestCase):
             "fi\n"
             "exec /bin/ls \"$@\"\n"))
         started = time.monotonic()
-        res = self.cli("serve", "gdrive-business")
+        res = self.cli("serve", "gdrive-sci")
         elapsed = time.monotonic() - started
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertLess(elapsed, 25,
                         "probe wedged on the hanging ls instead of abandoning it")
         with open(self.record) as fh:
-            self.assertIn("nfsmount gdrive-business:", fh.read())
+            self.assertIn("nfsmount gdrive-sci:", fh.read())
 
     def test_status_mountpoint_with_paren_in_base(self):
         # A base folder containing " (" must still be recognised as
@@ -450,7 +545,7 @@ class CliTests(unittest.TestCase):
         with open(settings2, "w") as fh:
             fh.write(FIXTURE_SETTINGS.replace(
                 'base_dir: "~/Cloud"', 'base_dir: "~/Cloud (old)"'))
-        mp = os.path.join(self.home, "Cloud (old)", "gdrive-business")
+        mp = os.path.join(self.home, "Cloud (old)", "gdrive-sci")
         os.makedirs(mp, exist_ok=True)
         state = os.path.join(self.tmp, "mount-state.txt")
         with open(state, "w") as fh:
@@ -458,7 +553,7 @@ class CliTests(unittest.TestCase):
         self.write_stub("mount", f"#!/bin/sh\ncat \"{state}\"\n")
         res = subprocess.run(
             [sys.executable, KIT_MOUNT, "--settings", settings2,
-             "status", "gdrive-business"],
+             "status", "gdrive-sci"],
             env=self.env, capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("MOUNTED", res.stdout)
@@ -468,7 +563,7 @@ class CliTests(unittest.TestCase):
             "#!/bin/sh\n"
             "if [ \"$1\" = \"version\" ]; then echo \"rclone v1.65.0\"; exit 0; fi\n"
             f"echo \"$@\" >> \"{self.record}\"\n"))
-        res = self.cli("start", "gdrive-business")
+        res = self.cli("start", "gdrive-sci")
         self.assertEqual(res.returncode, 2)
         self.assertIn("too old", res.stderr)
         self.assertIn("1.68", res.stderr)
@@ -479,12 +574,28 @@ class CliTests(unittest.TestCase):
             "#!/bin/sh\n"
             "if [ \"$1\" = \"version\" ]; then echo \"rclone v1.65.0\"; exit 0; fi\n"
             f"echo \"$@\" >> \"{self.record}\"\n"))
-        res = self.cli("agents", "write", "gdrive-personal")
+        res = self.cli("agents", "write", "gdrive-trees")
         self.assertEqual(res.returncode, 2)
         self.assertIn("too old", res.stderr)
         plist = os.path.join(self.env["SYNCKIT_LAUNCHAGENTS_DIR"],
-                             "com.synckit.mount.gdrive-personal.plist")
+                             "com.synckit.mount.gdrive-trees.plist")
         self.assertFalse(os.path.exists(plist))
+
+    def test_status_mountpoint_case_variant(self):
+        # macOS APFS is usually case-insensitive: settings may say
+        # ~/Cloud while the mount table reports the on-disk folder
+        # case, ~/cloud. That is the same mountpoint, not unmounted.
+        mp = os.path.join(self.home, "Cloud", "gdrive-sci")
+        variant = os.path.join(self.home, "cloud", "gdrive-sci")
+        self.write_stub(
+            "mount",
+            f"#!/bin/sh\necho 'localhost:/ on {variant} (nfs, tcp)'\n")
+        res = self.cli("status")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        sci = [line for line in res.stdout.splitlines()
+               if "gdrive-sci" in line][0]
+        self.assertIn("MOUNTED", sci)
+        self.assertIn(mp, sci)
 
     def test_status_with_symlinked_base_dir(self):
         # base_dir reaches the mountpoint through a symlink; the
@@ -497,14 +608,14 @@ class CliTests(unittest.TestCase):
         with open(settings2, "w") as fh:
             fh.write(FIXTURE_SETTINGS.replace(
                 'base_dir: "~/Cloud"', 'base_dir: "~/LinkCloud"'))
-        mp = os.path.join(real, "gdrive-business")
+        mp = os.path.join(real, "gdrive-sci")
         state = os.path.join(self.tmp, "mount-state.txt")
         with open(state, "w") as fh:
             fh.write(f"stubserver: on {mp} (nfs, tcp)\n")
         self.write_stub("mount", f"#!/bin/sh\ncat \"{state}\"\n")
         res = subprocess.run(
             [sys.executable, KIT_MOUNT, "--settings", settings2,
-             "status", "gdrive-business"],
+             "status", "gdrive-sci"],
             env=self.env, capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("MOUNTED", res.stdout)
@@ -513,7 +624,7 @@ class CliTests(unittest.TestCase):
         res = self.cli("status")
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("not mounted", res.stdout)
-        self.assertIn("gdrive-work", res.stdout)
+        self.assertIn("gdrive-homeaway", res.stdout)
 
     def test_unknown_remote_rejected(self):
         res = self.cli("start", "gdrive-nope")
