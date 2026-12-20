@@ -16,6 +16,9 @@ remotes:
     mount: true
   - name: onedrive-legacy
     mount: true
+  - name: dropbox-personal       # OneDrive/Dropbox remotes are added
+    mount: true                  # with `rclone config` too — see
+                                 # setup.md Section 4A
 
 # Mount layer (browse everything; files download on open, evict by age)
 mount:

@@ -217,6 +217,88 @@ backup you can't edit — treat those tokens as exposed: after the
 install verifies, run `rclone config reconnect <remote>:` for
 each affected remote to mint fresh tokens.
 
+## 4A. Add a OneDrive or Dropbox remote (optional — any time)
+
+The kit mounts **any** remote named in the settings file — the
+provider makes no difference to the mount layer. Google accounts
+come from Sections 2–3 (Path B) or arrive with the transferred
+config (Path A); OneDrive and Dropbox accounts are added with
+`rclone config` whenever you like — before the smoke test, or
+months later. Both are noticeably simpler than Google: there is
+**no cloud project to create and no client ID of your own** —
+rclone's built-in app registration works for both (a personal
+client ID only becomes interesting if you ever hit throttling).
+
+If `rclone config` asks for a password before showing its menu,
+that's your encrypted-config password from Section 4 — type it
+(it's unlocking the config file, not asking you to invent one).
+
+Names follow the same rule as the Google remotes: no spaces, one
+remote per account. Suggested: `onedrive-personal`,
+`onedrive-legacy`, `dropbox-personal`. Have two OneDrive
+accounts? Run the OneDrive steps twice with two different names,
+signing in to the matching Microsoft account each time.
+
+As in Section 3: type `rclone config` alone and answer the
+prompts one at a time — do not paste the answer key.
+
+**OneDrive** — the answers, in order:
+
+- `n` — New remote; name: `onedrive-personal`; Storage: `onedrive`
+- (If it asks for a region: press Enter for the default, global.)
+- client_id: *(blank)*; client_secret: *(blank)*
+- Edit advanced config: `n`
+- Use web browser to authenticate: `y`
+
+The browser opens: sign in to the Microsoft account for this
+remote and accept the permissions rclone asks for (read/write
+access to that account's files — that's the access the mount
+needs). Back in Terminal:
+
+- Choose connection type: `1` (OneDrive Personal or Business)
+- Found 1 drives — choose: `0`
+- Is that okay: `y`; Keep this remote: `y`; then `q` to quit.
+
+(Work/school accounts only: if sign-in ends with an
+"admin approval required" message, your organisation blocks
+third-party apps — that's their policy, not a kit fault.
+Personal Microsoft accounts are unaffected.)
+
+**Dropbox** — the answers, in order:
+
+- `n` — New remote; name: `dropbox-personal`; Storage: `dropbox`
+- App Key: *(blank)*; App Secret: *(blank)*
+
+Terminal then shows a `dropbox.com` authorisation link. Open it
+(some versions open the browser for you), sign in to the Dropbox
+account for this remote, and click **Allow**. Dropbox displays a
+code — paste it back at the `Enter the code:` prompt. Keep this
+remote: `y`; then `q` to quit.
+
+Verify each new remote the same way as a Google one:
+
+```sh
+rclone lsd onedrive-personal:    # top-level folders list
+rclone about onedrive-personal:  # quota — proves the token works
+rclone lsd dropbox-personal:
+rclone about dropbox-personal:
+```
+
+Then:
+
+- The new tokens were written into the same encrypted
+  `rclone.conf` — there is no extra encryption step. Re-run the
+  Section 4 fresh-shell check if you want the proof.
+- Add each new name to `config/settings.yaml` (exact name,
+  `mount: true`) before Section 6, and the kit will mount it
+  alongside the Google accounts. If the Section 6 agents are
+  already loaded when you add an account later, re-run
+  `kit-mount agents write` and `kit-mount agents load` after
+  editing the settings — the agents are generated from the file.
+- Sections 5–6 work with any of these remotes substituted for
+  the Google example. Section 7 (offline) only needs running
+  once — the cache behaviour is rclone's, not the provider's.
+
 ## 5. Manual mount smoke test (read-only first)
 
 Before the kit touches anything, prove rclone itself can mount.
