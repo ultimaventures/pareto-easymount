@@ -597,14 +597,20 @@ def _stop_child(child, mp):
 
 
 def _wait_healthy(child, mp, timeout):
+    """Wait for the NFS mount to appear. Deliberately does NOT list
+    the mountpoint: on a large Drive root, `ls -A` can take longer
+    than the probe timeout, and repeatedly starting/killing that
+    listing made healthy mounts look dead, causing real/fallback
+    mount flapping every health-timeout interval (2026-12-21).
+    Remote reachability is checked separately before mounting."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if child.poll() is not None:
             return False
-        if is_mounted(mp) and probe_mount(mp):
+        if is_mounted(mp):
             return True
         time.sleep(0.25)
-    return child.poll() is None and is_mounted(mp) and probe_mount(mp)
+    return child.poll() is None and is_mounted(mp)
 
 
 def _remote_reachable(remote):
@@ -683,6 +689,13 @@ def cmd_serve(settings, remote: str):
             run(offline_cache_args(settings, remote, mp))
         return
     while True:
+        if settings["mount"]["offline_cache_fallback"] and not _remote_reachable(remote):
+            print(f"{remote}: remote not reachable at startup", file=sys.stderr, flush=True)
+            if not _serve_offline_cache(settings, remote, mp):
+                raise SettingsError(
+                    f"{remote}: mount failed and no usable offline cache "
+                    f"at {cache_tree_for(settings, remote)}")
+            continue
         print(f"{remote}: serving mount at {mp}", flush=True)
         child = subprocess.Popen(cmd, stdin=subprocess.DEVNULL)
         try:
