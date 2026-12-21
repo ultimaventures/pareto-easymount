@@ -69,7 +69,7 @@ class ParserTests(unittest.TestCase):
         s = load_settings(EXAMPLE)
         self.assertEqual([r["name"] for r in s["remotes"]],
                          ["gdrive-personal", "gdrive-business", "onedrive-legacy",
-                          ])
+                          "dropbox-personal"])
         self.assertEqual(s["mount"]["cache"]["max_age"], "720h")
         self.assertEqual(s["mount"]["cache"]["dir"], "~/Library/Caches/SyncKit/rclone")
         self.assertEqual(s["safety"]["max_delete_percent"], 5)
