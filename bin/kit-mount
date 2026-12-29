@@ -643,7 +643,7 @@ def _serve_offline_cache(settings, remote, mp):
     child = subprocess.Popen(cmd, stdin=subprocess.DEVNULL)
     try:
         if not _wait_healthy(child, mp, _env_seconds(
-                "SYNCKIT_SERVE_HEALTH_TIMEOUT", 20)):
+                "SYNCKIT_SERVE_HEALTH_TIMEOUT", 180)):
             print(f"{remote}: offline cache mount did not become healthy",
                   file=sys.stderr, flush=True)
             _stop_child(child, mp)
@@ -700,7 +700,7 @@ def cmd_serve(settings, remote: str):
         child = subprocess.Popen(cmd, stdin=subprocess.DEVNULL)
         try:
             healthy = _wait_healthy(child, mp, _env_seconds(
-                "SYNCKIT_SERVE_HEALTH_TIMEOUT", 20))
+                "SYNCKIT_SERVE_HEALTH_TIMEOUT", 180))
             if healthy:
                 returncode = child.wait()
                 if is_mounted(mp):
