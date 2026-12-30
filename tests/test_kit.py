@@ -799,6 +799,30 @@ class MenubarPluginTests(unittest.TestCase):
         # Open folder still targets the real mountpoint, pipe intact.
         self.assertIn('param1="/Volumes/Team|Shared/gdrive"', res.stdout)
 
+    def test_last_error_line_gets_no_drive_actions(self):
+        # kit-mount prints a "last error: ..." diagnostic under an
+        # unmounted drive; it is not a drive named "last", even
+        # when the error text contains a " /path".
+        res, _ = self.run_plugin(
+            "echo '        gdrive  not mounted  agent: no   "
+            "cache: 1G      quota: 1G/2G (50%)       /Volumes/Drives/gdrive'\n"
+            "echo '                  last error: cannot reach /Volumes/Drives'\n")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("last error: cannot reach", res.stdout)
+        self.assertEqual(res.stdout.count("--Remount"), 1)
+        self.assertEqual(res.stdout.count("--Disconnect"), 1)
+        self.assertEqual(res.stdout.count("--Open folder"), 1)
+        self.assertNotIn('param3="last"', res.stdout)
+
+    def test_remote_named_last_keeps_its_actions(self):
+        res, _ = self.run_plugin(
+            "echo '            last  not mounted  agent: no   "
+            "cache: 1G      quota: 1G/2G (50%)       /Volumes/Drives/last'\n")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn('param3="last"', res.stdout)
+        self.assertIn("--Remount", res.stdout)
+        self.assertIn("--Disconnect", res.stdout)
+
     def test_failed_status_shows_warning_without_actions(self):
         res, _ = self.run_plugin(
             "echo 'kit-mount: settings.yaml not found' >&2\nexit 2\n")

@@ -26,6 +26,16 @@ fi
 if printf "%s\n" "$STATUS" | grep -q "not mounted"; then echo "EasyMount ⚠"; else echo "EasyMount ✓"; fi
 echo "---"
 printf "%s\n" "$STATUS" | while IFS= read -r line; do
+  # Diagnostic lines ("last error: ...") follow an unmounted drive
+  # row; show them as labels, not as a drive named "last" with
+  # Remount/Disconnect actions. Drive rows are space-padded too,
+  # so match the trimmed text, not leading whitespace alone.
+  trimmed=${line#"${line%%[! ]*}"}
+  case "$trimmed" in
+    "last error: "*)
+      echo "$(printf "%s" "$line" | sed 's#|#¦#g') | font=Menlo size=11"
+      continue ;;
+  esac
   remote=$(printf "%s\n" "$line" | awk "{print \$1}")
   [ -n "$remote" ] || continue
   # Status lines end with the resolved mountpoint (honoring the
