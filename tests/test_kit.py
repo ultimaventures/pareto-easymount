@@ -623,11 +623,16 @@ class CliTests(unittest.TestCase):
         self.assertIn("MOUNTED", res.stdout)
 
     def test_status_runs_and_reports(self):
+        self.write_stub("rclone", (
+            "#!/bin/sh\n"
+            "if [ \"$1\" = \"about\" ]; then "
+            "echo '{\"total\": 10737418240, \"used\": 9663676416}'; exit 0; fi\n"
+            "exit 0\n"))
         res = self.cli("status")
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("not mounted", res.stdout)
         self.assertIn("gdrive-homeaway", res.stdout)
-        self.assertIn("quota:", res.stdout)
+        self.assertIn("quota: 9.0 GiB/10.0 GiB (90%) ⚠", res.stdout)
 
     def test_unknown_remote_rejected(self):
         res = self.cli("start", "gdrive-nope")
