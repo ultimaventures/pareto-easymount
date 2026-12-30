@@ -616,9 +616,9 @@ def _wait_healthy(child, mp, timeout):
 
 def classify_error(text):
     t=(text or "").lower()
-    if any(x in t for x in ("quota", "storage full", "insufficient storage", "403 storagequota")):
+    if re.search(r"\b(storagequota|storage full|insufficient storage|quota exceeded)\b",t):
         return "quota"
-    if any(x in t for x in ("oauth", "token expired", "invalid_grant", "unauthorized", "401", "password")):
+    if re.search(r"\b(oauth|token expired|invalid_grant|unauthorized|status 401|http 401|wrong password|configuration password)\b",t):
         return "auth"
     return "transient"
 
@@ -629,14 +629,16 @@ def notify_user(remote, kind, detail=""):
     msg={"quota":f"{remote} storage is full. Free space, then remount.",
          "auth":f"{remote} sign-in needs attention. Reconnect the account.",
          "transient":f"{remote} has failed repeatedly. Check kit-mount status."}[kind]
-    script='display notification %r with title "EasyMount"' % msg
-    subprocess.run(["osascript","-e",script],capture_output=True,timeout=10)
+    try:
+        subprocess.run(["osascript","-e",'on run argv','-e','display notification (item 1 of argv) with title "EasyMount"','-e','end run',msg],capture_output=True,timeout=10)
+    except Exception as e:
+        print(f"{remote}: notification failed: {e}",file=sys.stderr,flush=True)
 
 def _remote_check(remote):
     try:
         res=subprocess.run([rclone_bin(),"lsd",f"{remote}:","--max-depth","1"],capture_output=True,text=True,timeout=15,stdin=subprocess.DEVNULL)
     except (FileNotFoundError,subprocess.TimeoutExpired) as e:
-        return False,"transient",str(e)
+        return False,"timeout",str(e)
     if res.returncode==0:return True,None,""
     detail=(res.stderr or res.stdout or "").strip()
     return False,classify_error(detail),detail
@@ -711,10 +713,11 @@ def cmd_serve(settings, remote: str):
         return
     while True:
         reachable, kind, detail = _remote_check(remote)
-        if settings["mount"]["offline_cache_fallback"] and not reachable:
+        if not reachable and kind != "timeout":
             print(f"{remote}: remote not reachable at startup ({kind}): {detail}", file=sys.stderr, flush=True)
             if kind in ("quota","auth"):
                 notify_user(remote, kind, detail)
+        if settings["mount"]["offline_cache_fallback"] and not reachable and kind != "timeout":
             if not _serve_offline_cache(settings, remote, mp):
                 raise SettingsError(
                     f"{remote}: mount failed and no usable offline cache "
@@ -833,13 +836,18 @@ def quota_for(remote):
     return "quota: —"
 
 def cmd_status(settings, names, quota=True):
+    quotas={}
+    if quota:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=max(1,len(names))) as ex:
+            quotas=dict(zip(names,ex.map(quota_for,names)))
     for remote in names:
         mp = mountpoint_for(settings, remote)
         state = "MOUNTED " if is_mounted(mp) else "not mounted"
         agent = "agent: yes" if os.path.exists(plist_path(remote)) else "agent: no"
         size = cache_size_for(settings, remote)
         cache = f"cache: {fmt_bytes(size)}" if size is not None else "cache: —"
-        q=quota_for(remote) if quota else "quota: skipped"
+        q=quotas.get(remote,"quota: —") if quota else "quota: skipped"
         print(f"{remote:>16}  {state:<12} {agent:<11} {cache:<14} {q:<28} {mp}")
 
 
@@ -948,6 +956,7 @@ def main(argv=None):
     for name in ("start", "status"):
         p = sub.add_parser(name)
         p.add_argument("remote", nargs="?", help="one remote (default: all mountable)")
+        if name=="status":p.add_argument("--no-quota",action="store_true",help="skip quota queries")
     p = sub.add_parser("stop")
     p.add_argument("remote", nargs="?", help="one remote (default: all mountable)")
     p.add_argument("--force", action="store_true",
@@ -988,7 +997,7 @@ def main(argv=None):
         elif cmd == "stop":
             cmd_stop(settings, names, force=args.force)
         elif cmd == "status":
-            cmd_status(settings, names)
+            cmd_status(settings, names, quota=not getattr(args,"no_quota",False))
         elif cmd == "serve":
             cmd_serve(settings, names[0])
         elif cmd == "agents":
