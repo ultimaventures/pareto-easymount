@@ -625,6 +625,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("not mounted", res.stdout)
         self.assertIn("gdrive-homeaway", res.stdout)
+        self.assertIn("quota:", res.stdout)
 
     def test_unknown_remote_rejected(self):
         res = self.cli("start", "gdrive-nope")

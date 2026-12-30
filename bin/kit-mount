@@ -84,6 +84,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import json
 import plistlib
 import re
 import shutil
@@ -613,15 +614,35 @@ def _wait_healthy(child, mp, timeout):
     return child.poll() is None and is_mounted(mp)
 
 
-def _remote_reachable(remote):
+def classify_error(text):
+    t=(text or "").lower()
+    if any(x in t for x in ("quota", "storage full", "insufficient storage", "403 storagequota")):
+        return "quota"
+    if any(x in t for x in ("oauth", "token expired", "invalid_grant", "unauthorized", "401", "password")):
+        return "auth"
+    return "transient"
+
+def notify_user(remote, kind, detail=""):
+    # Immediate for quota/auth; transient callers gate repetition.
+    if sys.platform != "darwin" or os.environ.get("SYNCKIT_NO_NOTIFY"):
+        return
+    msg={"quota":f"{remote} storage is full. Free space, then remount.",
+         "auth":f"{remote} sign-in needs attention. Reconnect the account.",
+         "transient":f"{remote} has failed repeatedly. Check kit-mount status."}[kind]
+    script='display notification %r with title "EasyMount"' % msg
+    subprocess.run(["osascript","-e",script],capture_output=True,timeout=10)
+
+def _remote_check(remote):
     try:
-        res = subprocess.run(
-            [rclone_bin(), "lsd", f"{remote}:", "--max-depth", "1"],
-            capture_output=True, text=True, timeout=15,
-            stdin=subprocess.DEVNULL)
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        return False
-    return res.returncode == 0
+        res=subprocess.run([rclone_bin(),"lsd",f"{remote}:","--max-depth","1"],capture_output=True,text=True,timeout=15,stdin=subprocess.DEVNULL)
+    except (FileNotFoundError,subprocess.TimeoutExpired) as e:
+        return False,"transient",str(e)
+    if res.returncode==0:return True,None,""
+    detail=(res.stderr or res.stdout or "").strip()
+    return False,classify_error(detail),detail
+
+def _remote_reachable(remote):
+    return _remote_check(remote)[0]
 
 
 def offline_cache_args(settings, remote, mp):
@@ -689,8 +710,11 @@ def cmd_serve(settings, remote: str):
             run(offline_cache_args(settings, remote, mp))
         return
     while True:
-        if settings["mount"]["offline_cache_fallback"] and not _remote_reachable(remote):
-            print(f"{remote}: remote not reachable at startup", file=sys.stderr, flush=True)
+        reachable, kind, detail = _remote_check(remote)
+        if settings["mount"]["offline_cache_fallback"] and not reachable:
+            print(f"{remote}: remote not reachable at startup ({kind}): {detail}", file=sys.stderr, flush=True)
+            if kind in ("quota","auth"):
+                notify_user(remote, kind, detail)
             if not _serve_offline_cache(settings, remote, mp):
                 raise SettingsError(
                     f"{remote}: mount failed and no usable offline cache "
@@ -795,14 +819,28 @@ def fmt_bytes(n):
     return f"{n:.1f} TiB"
 
 
-def cmd_status(settings, names):
+def quota_for(remote):
+    try:
+        res=subprocess.run([rclone_bin(),"about",f"{remote}:","--json"],capture_output=True,text=True,timeout=15,stdin=subprocess.DEVNULL)
+        data=json.loads(res.stdout)
+        total,used=data.get("total"),data.get("used")
+        if total and used is not None:
+            pct=100*used/total
+            warn=" ⚠" if pct>=90 else ""
+            return f"quota: {fmt_bytes(used)}/{fmt_bytes(total)} ({pct:.0f}%){warn}"
+    except Exception:
+        pass
+    return "quota: —"
+
+def cmd_status(settings, names, quota=True):
     for remote in names:
         mp = mountpoint_for(settings, remote)
         state = "MOUNTED " if is_mounted(mp) else "not mounted"
         agent = "agent: yes" if os.path.exists(plist_path(remote)) else "agent: no"
         size = cache_size_for(settings, remote)
         cache = f"cache: {fmt_bytes(size)}" if size is not None else "cache: —"
-        print(f"{remote:>16}  {state:<12} {agent:<11} {cache:<14} {mp}")
+        q=quota_for(remote) if quota else "quota: skipped"
+        print(f"{remote:>16}  {state:<12} {agent:<11} {cache:<14} {q:<28} {mp}")
 
 
 # ------------------------------------------------------------------ agents
