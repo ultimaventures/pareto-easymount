@@ -784,6 +784,21 @@ class MenubarPluginTests(unittest.TestCase):
         # Executable paths are quoted (kit path contains a space).
         self.assertIn(f'shell="{kit}/bin/kit-mount"', res.stdout)
 
+    def test_pipe_in_mountpoint_does_not_break_menu_label(self):
+        res, _ = self.run_plugin(
+            "echo '        gdrive  MOUNTED      agent: yes  "
+            "cache: 1G      quota: 1G/2G (50%)       "
+            "/Volumes/Team|Shared/gdrive'\n")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        # Label shows a display-safe substitute; the only "|" on the
+        # row is xbar's parameter delimiter.
+        row = [ln for ln in res.stdout.splitlines()
+               if "Team" in ln and "font=Menlo" in ln][0]
+        self.assertIn("/Volumes/Team¦Shared/gdrive", row)
+        self.assertEqual(row.count("|"), 1)
+        # Open folder still targets the real mountpoint, pipe intact.
+        self.assertIn('param1="/Volumes/Team|Shared/gdrive"', res.stdout)
+
     def test_failed_status_shows_warning_without_actions(self):
         res, _ = self.run_plugin(
             "echo 'kit-mount: settings.yaml not found' >&2\nexit 2\n")

@@ -11,13 +11,14 @@ if [ "$1" = "disconnect" ]; then
 fi
 KIT="${EASYMOUNT_KIT:-$HOME/personal-tools/rclone-sync-kit}"
 BIN="$KIT/bin/kit-mount"
-if [ ! -x "$BIN" ]; then echo "EasyMount ⚠"; echo "---"; echo "kit-mount not found at $BIN"; exit 0; fi
+if [ ! -x "$BIN" ]; then echo "EasyMount ⚠"; echo "---"; printf "kit-mount not found at %s\n" "$BIN" | sed 's#|#¦#g'; exit 0; fi
 STATUS="$("$BIN" status 2>&1)"
 if [ $? -ne 0 ]; then
   echo "EasyMount ⚠"
   echo "---"
   echo "kit-mount status failed:"
-  printf "%s\n" "$STATUS"
+  # xbar splits labels at "|", so display text must not contain one.
+  printf "%s\n" "$STATUS" | sed 's#|#¦#g'
   echo "---"
   echo "Refresh | refresh=true"
   exit 0
@@ -34,7 +35,9 @@ printf "%s\n" "$STATUS" | while IFS= read -r line; do
     *" /"*) mp="/${line#* /}" ;;
     *) mp="" ;;
   esac
-  echo "$line | font=Menlo size=11"
+  # Label only: keep the original $mp for the Open folder argument.
+  label=$(printf "%s" "$line" | sed 's#|#¦#g')
+  echo "$label | font=Menlo size=11"
   if [ -n "$mp" ]; then
     echo "--Open folder | shell=open param1=\"$mp\" terminal=false"
   fi
