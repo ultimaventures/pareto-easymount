@@ -707,6 +707,33 @@ class NotifyTests(unittest.TestCase):
             self.assertEqual(len(lines), 200)
             self.assertTrue(lines[0].startswith("ERROR: "))
 
+    def test_cached_poll_success_resets_dedup_timeout_does_not(self):
+        kit_mount = self.load_kit_mount()
+        for check, expected in (((True, None, ""), 1),
+                                ((False, "timeout", ""), 0)):
+            calls = []
+            child = mock.Mock()
+            child.poll.return_value = None
+            with tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.object(kit_mount, "cache_tree_for",
+                                      return_value=tmp), \
+                    mock.patch.object(kit_mount, "prepare_mountpoint"), \
+                    mock.patch.object(kit_mount, "offline_cache_args",
+                                      return_value=["stub"]), \
+                    mock.patch.object(kit_mount.subprocess, "Popen",
+                                      return_value=child), \
+                    mock.patch.object(kit_mount, "_wait_healthy",
+                                      return_value=True), \
+                    mock.patch.object(kit_mount, "_remote_check",
+                                      return_value=check), \
+                    mock.patch.object(kit_mount, "_stop_child"), \
+                    mock.patch.dict(os.environ,
+                                    {"SYNCKIT_OFFLINE_POLL": "0"}):
+                self.assertTrue(kit_mount._serve_offline_cache(
+                    {}, "gdrive-trees", "/tmp/mp",
+                    on_reachable=lambda: calls.append(1)))
+            self.assertEqual(len(calls), expected)
+
     def test_last_error_ignores_remote_name(self):
         kit_mount = self.load_kit_mount()
         with tempfile.TemporaryDirectory() as tmp:

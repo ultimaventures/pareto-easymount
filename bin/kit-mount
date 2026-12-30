@@ -661,7 +661,7 @@ def offline_cache_args(settings, remote, mp):
             "--cache-dir", cache_dir_for(settings)]
 
 
-def _serve_offline_cache(settings, remote, mp, on_transient=None, on_classified=None):
+def _serve_offline_cache(settings, remote, mp, on_transient=None, on_classified=None, on_reachable=None):
     """Mount cached bytes read-only at mp until the remote answers.
     Returns True when it is time to retry the real mount."""
     cache_tree = cache_tree_for(settings, remote)
@@ -700,6 +700,12 @@ def _serve_offline_cache(settings, remote, mp, on_transient=None, on_classified=
                 on_transient(_detail)
             # A slow root listing (timeout) must not veto the real
             # mount forever: swap back and let the mount try.
+            if reachable and on_reachable:
+                # A genuinely successful poll ends the outage, so
+                # notification deduplication resets like it does
+                # for a successful startup check. A timeout-only
+                # retry is not a success and must not reset it.
+                on_reachable()
             if reachable or kind == "timeout":
                 print(f"{remote}: remote reachable again; swapping "
                       "offline cache for the real mount", flush=True)
@@ -746,6 +752,8 @@ def cmd_serve(settings, remote: str):
         if kind not in notified_kinds:
             notified_kinds.add(kind)
             notify_user(settings, remote, kind, detail)
+    def note_reachable():
+        notified_kinds.clear()
     def note_transient(detail):
         nonlocal transient_failures
         transient_failures += 1
@@ -765,7 +773,7 @@ def cmd_serve(settings, remote: str):
             if kind in ("quota","auth"):
                 note_classified(kind, detail)
         if settings["mount"]["offline_cache_fallback"] and not reachable and kind != "timeout":
-            if not _serve_offline_cache(settings, remote, mp, note_transient, note_classified):
+            if not _serve_offline_cache(settings, remote, mp, note_transient, note_classified, note_reachable):
                 raise SettingsError(
                     f"{remote}: mount failed and no usable offline cache "
                     f"at {cache_tree_for(settings, remote)}")
@@ -793,7 +801,7 @@ def cmd_serve(settings, remote: str):
             raise
         if not settings["mount"]["offline_cache_fallback"]:
             raise SettingsError(f"{remote}: mount failed at startup")
-        if not _serve_offline_cache(settings, remote, mp, note_transient, note_classified):
+        if not _serve_offline_cache(settings, remote, mp, note_transient, note_classified, note_reachable):
             raise SettingsError(
                 f"{remote}: mount failed and no usable offline cache "
                 f"at {cache_tree_for(settings, remote)}")
