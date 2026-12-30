@@ -722,8 +722,17 @@ def cmd_serve(settings, remote: str):
         if settings["mount"]["offline_cache_fallback"]:
             run(offline_cache_args(settings, remote, mp))
         return
+    transient_failures = 0
     while True:
         reachable, kind, detail = _remote_check(remote)
+        if reachable:
+            transient_failures = 0
+        elif kind == "transient":
+            transient_failures += 1
+            # Repeated unrecognized failures surface to the user
+            # once, with the actual error, instead of only logging.
+            if transient_failures == 3:
+                notify_user(settings, remote, "transient", detail)
         if not reachable and kind != "timeout":
             print(f"{remote}: remote not reachable at startup ({kind}): {detail}", file=sys.stderr, flush=True)
             if kind in ("quota","auth"):
