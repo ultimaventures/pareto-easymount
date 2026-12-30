@@ -618,7 +618,7 @@ def classify_error(text):
     t=(text or "").lower()
     if re.search(r"\b(storagequota|storage full|insufficient storage|quota exceeded)\b",t):
         return "quota"
-    if re.search(r"\b(oauth|token expired|invalid_grant|unauthorized|status 401|http 401|wrong password|configuration password)\b",t):
+    if re.search(r"\b(oauth|token expired|invalid_grant|unauthorized|status 401|http 401|error 401|autherror|invalid credentials|wrong password|configuration password)\b",t):
         return "auth"
     return "transient"
 
@@ -661,7 +661,7 @@ def offline_cache_args(settings, remote, mp):
             "--cache-dir", cache_dir_for(settings)]
 
 
-def _serve_offline_cache(settings, remote, mp):
+def _serve_offline_cache(settings, remote, mp, on_transient=None):
     """Mount cached bytes read-only at mp until the remote answers.
     Returns True when it is time to retry the real mount."""
     cache_tree = cache_tree_for(settings, remote)
@@ -683,6 +683,11 @@ def _serve_offline_cache(settings, remote, mp):
         while child.poll() is None:
             time.sleep(poll)
             reachable, kind, _detail = _remote_check(remote)
+            if not reachable and kind == "transient" and on_transient:
+                # Count polls too: a continuous outage spent serving
+                # the offline cache must still reach the caller's
+                # repeated-failure notification threshold.
+                on_transient(_detail)
             # A slow root listing (timeout) must not veto the real
             # mount forever: swap back and let the mount try.
             if reachable or kind == "timeout":
@@ -723,22 +728,25 @@ def cmd_serve(settings, remote: str):
             run(offline_cache_args(settings, remote, mp))
         return
     transient_failures = 0
+    def note_transient(detail):
+        nonlocal transient_failures
+        transient_failures += 1
+        # Repeated unrecognized failures surface to the user
+        # once, with the actual error, instead of only logging.
+        if transient_failures == 3:
+            notify_user(settings, remote, "transient", detail)
     while True:
         reachable, kind, detail = _remote_check(remote)
         if reachable:
             transient_failures = 0
         elif kind == "transient":
-            transient_failures += 1
-            # Repeated unrecognized failures surface to the user
-            # once, with the actual error, instead of only logging.
-            if transient_failures == 3:
-                notify_user(settings, remote, "transient", detail)
+            note_transient(detail)
         if not reachable and kind != "timeout":
             print(f"{remote}: remote not reachable at startup ({kind}): {detail}", file=sys.stderr, flush=True)
             if kind in ("quota","auth"):
                 notify_user(settings, remote, kind, detail)
         if settings["mount"]["offline_cache_fallback"] and not reachable and kind != "timeout":
-            if not _serve_offline_cache(settings, remote, mp):
+            if not _serve_offline_cache(settings, remote, mp, note_transient):
                 raise SettingsError(
                     f"{remote}: mount failed and no usable offline cache "
                     f"at {cache_tree_for(settings, remote)}")
@@ -766,7 +774,7 @@ def cmd_serve(settings, remote: str):
             raise
         if not settings["mount"]["offline_cache_fallback"]:
             raise SettingsError(f"{remote}: mount failed at startup")
-        if not _serve_offline_cache(settings, remote, mp):
+        if not _serve_offline_cache(settings, remote, mp, note_transient):
             raise SettingsError(
                 f"{remote}: mount failed and no usable offline cache "
                 f"at {cache_tree_for(settings, remote)}")
@@ -855,18 +863,40 @@ def quota_for(remote):
         pass
     return "quota: —"
 
+def _tail_lines(path, count=200):
+    """Last `count` lines, read backwards in chunks so a large log
+    is never loaded whole just to show its final error."""
+    chunks, remaining = [], count
+    with open(path, "rb") as fh:
+        fh.seek(0, os.SEEK_END)
+        pos = fh.tell()
+        while pos > 0 and remaining > 0:
+            step = min(8192, pos)
+            pos -= step
+            fh.seek(pos)
+            chunk = fh.read(step)
+            chunks.append(chunk)
+            remaining -= chunk.count(b"\n")
+    text = b"".join(reversed(chunks)).decode("utf-8", "replace")
+    return text.splitlines()[-count:]
+
 def last_error_for(remote):
     """Most recent error line from the mount log, so status shows
     what actually failed instead of sending the user to the log."""
     try:
-        with open(os.path.join(log_dir(), f"mount-{remote}.log")) as fh:
-            lines = fh.readlines()[-200:]
+        lines = _tail_lines(os.path.join(log_dir(), f"mount-{remote}.log"))
     except OSError:
         return ""
+    prefix = f"{remote}: "
     for line in reversed(lines):
-        low = line.lower()
-        if any(k in low for k in ("error", "critical", "not reachable",
-                                  "did not become healthy", "failed")):
+        # Match the message, not the remote name: a remote called
+        # e.g. error-backup must not turn its own successful
+        # "serving mount" line into the last error.
+        msg = line[len(prefix):] if line.startswith(prefix) else line
+        low = msg.lower()
+        if re.search(r"\b(error|critical|failed)\b", low) or any(
+                k in low for k in ("not reachable",
+                                   "did not become healthy")):
             return line.strip()[:200]
     return ""
 

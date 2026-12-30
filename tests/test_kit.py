@@ -681,6 +681,31 @@ class NotifyTests(unittest.TestCase):
             self.assertEqual(run.call_count, expected_calls)
 
 
+    def test_classify_google_401_as_auth(self):
+        kit_mount = self.load_kit_mount()
+        self.assertEqual(kit_mount.classify_error(
+            "googleapi: Error 401: Invalid Credentials, authError"),
+            "auth")
+
+    def test_last_error_ignores_remote_name(self):
+        kit_mount = self.load_kit_mount()
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "mount-error-backup.log"),
+                      "w") as fh:
+                fh.write("error-backup: serving mount at /tmp/x\n")
+            with mock.patch.dict(
+                    os.environ, {"SYNCKIT_LOG_DIR": tmp}):
+                self.assertEqual(
+                    kit_mount.last_error_for("error-backup"), "")
+                with open(os.path.join(
+                        tmp, "mount-error-backup.log"), "a") as fh:
+                    fh.write("error-backup: remote not reachable "
+                             "at startup (transient): boom\n")
+                self.assertIn(
+                    "not reachable",
+                    kit_mount.last_error_for("error-backup"))
+
+
 class InstallShTests(unittest.TestCase):
     def test_install_sh_fails_loudly(self):
         res = subprocess.run(["sh", INSTALL_SH], capture_output=True, text=True)
