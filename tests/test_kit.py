@@ -10,6 +10,7 @@ into the temp dir, never the owner's git-ignored instance file —
 the suite must pass on a fresh clone with no accounts configured.
 """
 
+import importlib.util
 import json
 import os
 import plistlib
@@ -18,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(KIT, "lib"))
@@ -621,10 +623,27 @@ class CliTests(unittest.TestCase):
         self.assertIn("MOUNTED", res.stdout)
 
     def test_status_runs_and_reports(self):
+        self.write_stub("rclone", (
+            "#!/bin/sh\n"
+            "if [ \"$1\" = \"about\" ]; then "
+            "echo '{\"total\": 10737418240, \"used\": 9663676416}'; exit 0; fi\n"
+            "exit 0\n"))
         res = self.cli("status")
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("not mounted", res.stdout)
         self.assertIn("gdrive-homeaway", res.stdout)
+        self.assertIn("quota: 9.0 GiB/10.0 GiB (90%) ⚠", res.stdout)
+
+    def test_status_shows_last_error_from_log(self):
+        log_dir = self.env["SYNCKIT_LOG_DIR"]
+        os.makedirs(log_dir, exist_ok=True)
+        with open(os.path.join(log_dir, "mount-gdrive-sci.log"), "w") as fh:
+            fh.write("2026-12-30 serving mount\n"
+                     "ERROR: storageQuota exceeded for sci\n")
+        res = self.cli("status", "--no-quota")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("last error:", res.stdout)
+        self.assertIn("storageQuota exceeded", res.stdout)
 
     def test_unknown_remote_rejected(self):
         res = self.cli("start", "gdrive-nope")
@@ -637,6 +656,101 @@ class CliTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         data = json.loads(res.stdout)
         self.assertEqual(data["safety"]["max_delete_percent"], 5)
+
+
+class NotifyTests(unittest.TestCase):
+    def load_kit_mount(self):
+        spec = importlib.util.spec_from_loader(
+            "kit_mount", loader=None)
+        with open(KIT_MOUNT) as fh:
+            code = fh.read()
+        module = importlib.util.module_from_spec(spec)
+        module.__file__ = KIT_MOUNT
+        exec(compile(code, KIT_MOUNT, "exec"), module.__dict__)
+        return module
+
+    def test_macos_notifications_setting_gates_notify_user(self):
+        kit_mount = self.load_kit_mount()
+        for enabled, expected_calls in ((False, 0), (True, 1)):
+            settings = {"notify": {"macos_notifications": enabled}}
+            with mock.patch.object(kit_mount.sys, "platform", "darwin"), \
+                    mock.patch.dict(os.environ, {}, clear=False), \
+                    mock.patch.object(kit_mount.subprocess, "run") as run:
+                os.environ.pop("SYNCKIT_NO_NOTIFY", None)
+                kit_mount.notify_user(settings, "gdrive-trees", "quota")
+            self.assertEqual(run.call_count, expected_calls)
+
+
+    def test_classify_google_401_as_auth(self):
+        kit_mount = self.load_kit_mount()
+        self.assertEqual(kit_mount.classify_error(
+            "googleapi: Error 401: Invalid Credentials, authError"),
+            "auth")
+
+    def test_classify_drive_storage_quota_as_quota(self):
+        kit_mount = self.load_kit_mount()
+        for text in (
+                "googleapi: Error 403: The user's Drive storage "
+                "quota has been exceeded., storageQuotaExceeded",
+                "storageQuotaExceeded"):
+            self.assertEqual(kit_mount.classify_error(text), "quota")
+
+    def test_tail_lines_reads_oldest_line_in_full(self):
+        kit_mount = self.load_kit_mount()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "mount.log")
+            with open(path, "w") as fh:
+                fh.write("ERROR: " + "x" * 44 + "\n")
+                for _ in range(199):
+                    fh.write("f" * 40 + "\n")
+            lines = kit_mount._tail_lines(path)
+            self.assertEqual(len(lines), 200)
+            self.assertTrue(lines[0].startswith("ERROR: "))
+
+    def test_cached_poll_success_resets_dedup_timeout_does_not(self):
+        kit_mount = self.load_kit_mount()
+        for check, expected in (((True, None, ""), 1),
+                                ((False, "timeout", ""), 0)):
+            calls = []
+            child = mock.Mock()
+            child.poll.return_value = None
+            with tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.object(kit_mount, "cache_tree_for",
+                                      return_value=tmp), \
+                    mock.patch.object(kit_mount, "prepare_mountpoint"), \
+                    mock.patch.object(kit_mount, "offline_cache_args",
+                                      return_value=["stub"]), \
+                    mock.patch.object(kit_mount.subprocess, "Popen",
+                                      return_value=child), \
+                    mock.patch.object(kit_mount, "_wait_healthy",
+                                      return_value=True), \
+                    mock.patch.object(kit_mount, "_remote_check",
+                                      return_value=check), \
+                    mock.patch.object(kit_mount, "_stop_child"), \
+                    mock.patch.dict(os.environ,
+                                    {"SYNCKIT_OFFLINE_POLL": "0"}):
+                self.assertTrue(kit_mount._serve_offline_cache(
+                    {}, "gdrive-trees", "/tmp/mp",
+                    on_reachable=lambda: calls.append(1)))
+            self.assertEqual(len(calls), expected)
+
+    def test_last_error_ignores_remote_name(self):
+        kit_mount = self.load_kit_mount()
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "mount-error-backup.log"),
+                      "w") as fh:
+                fh.write("error-backup: serving mount at /tmp/x\n")
+            with mock.patch.dict(
+                    os.environ, {"SYNCKIT_LOG_DIR": tmp}):
+                self.assertEqual(
+                    kit_mount.last_error_for("error-backup"), "")
+                with open(os.path.join(
+                        tmp, "mount-error-backup.log"), "a") as fh:
+                    fh.write("error-backup: remote not reachable "
+                             "at startup (transient): boom\n")
+                self.assertIn(
+                    "not reachable",
+                    kit_mount.last_error_for("error-backup"))
 
 
 class InstallShTests(unittest.TestCase):
