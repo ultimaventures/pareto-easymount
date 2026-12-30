@@ -616,7 +616,7 @@ def _wait_healthy(child, mp, timeout):
 
 def classify_error(text):
     t=(text or "").lower()
-    if re.search(r"\b(storagequota|storage full|insufficient storage|quota exceeded)\b",t):
+    if re.search(r"\b(storagequota(?:exceeded)?|storage full|insufficient storage|quota exceeded|storage quota has been exceeded)\b",t):
         return "quota"
     if re.search(r"\b(oauth|token expired|invalid_grant|unauthorized|status 401|http 401|error 401|autherror|invalid credentials|wrong password|configuration password)\b",t):
         return "auth"
@@ -661,7 +661,7 @@ def offline_cache_args(settings, remote, mp):
             "--cache-dir", cache_dir_for(settings)]
 
 
-def _serve_offline_cache(settings, remote, mp, on_transient=None):
+def _serve_offline_cache(settings, remote, mp, on_transient=None, on_classified=None):
     """Mount cached bytes read-only at mp until the remote answers.
     Returns True when it is time to retry the real mount."""
     cache_tree = cache_tree_for(settings, remote)
@@ -683,6 +683,16 @@ def _serve_offline_cache(settings, remote, mp, on_transient=None):
         while child.poll() is None:
             time.sleep(poll)
             reachable, kind, _detail = _remote_check(remote)
+            if not reachable and kind in ("quota", "auth"):
+                # A failure that becomes quota/auth while serving the
+                # cache (e.g. credentials expire during an outage)
+                # must surface like a startup one, not be discarded
+                # by the transient-only poll handling. The caller
+                # deduplicates notifications while it persists.
+                print(f"{remote}: remote check failed ({kind}): "
+                      f"{_detail}", file=sys.stderr, flush=True)
+                if on_classified:
+                    on_classified(kind, _detail)
             if not reachable and kind == "transient" and on_transient:
                 # Count polls too: a continuous outage spent serving
                 # the offline cache must still reach the caller's
@@ -728,6 +738,14 @@ def cmd_serve(settings, remote: str):
             run(offline_cache_args(settings, remote, mp))
         return
     transient_failures = 0
+    notified_kinds = set()
+    def note_classified(kind, detail):
+        # Once per kind per outage within this process; reset on a
+        # successful check. (Across agent restarts this resets --
+        # persistent dedup is a separate design choice.)
+        if kind not in notified_kinds:
+            notified_kinds.add(kind)
+            notify_user(settings, remote, kind, detail)
     def note_transient(detail):
         nonlocal transient_failures
         transient_failures += 1
@@ -739,14 +757,15 @@ def cmd_serve(settings, remote: str):
         reachable, kind, detail = _remote_check(remote)
         if reachable:
             transient_failures = 0
+            notified_kinds.clear()
         elif kind == "transient":
             note_transient(detail)
         if not reachable and kind != "timeout":
             print(f"{remote}: remote not reachable at startup ({kind}): {detail}", file=sys.stderr, flush=True)
             if kind in ("quota","auth"):
-                notify_user(settings, remote, kind, detail)
+                note_classified(kind, detail)
         if settings["mount"]["offline_cache_fallback"] and not reachable and kind != "timeout":
-            if not _serve_offline_cache(settings, remote, mp, note_transient):
+            if not _serve_offline_cache(settings, remote, mp, note_transient, note_classified):
                 raise SettingsError(
                     f"{remote}: mount failed and no usable offline cache "
                     f"at {cache_tree_for(settings, remote)}")
@@ -774,7 +793,7 @@ def cmd_serve(settings, remote: str):
             raise
         if not settings["mount"]["offline_cache_fallback"]:
             raise SettingsError(f"{remote}: mount failed at startup")
-        if not _serve_offline_cache(settings, remote, mp, note_transient):
+        if not _serve_offline_cache(settings, remote, mp, note_transient, note_classified):
             raise SettingsError(
                 f"{remote}: mount failed and no usable offline cache "
                 f"at {cache_tree_for(settings, remote)}")
@@ -866,7 +885,9 @@ def quota_for(remote):
 def _tail_lines(path, count=200):
     """Last `count` lines, read backwards in chunks so a large log
     is never loaded whole just to show its final error."""
-    chunks, remaining = [], count
+    # One extra newline: counting exactly `count` can stop inside
+    # the oldest requested line and truncate it.
+    chunks, remaining = [], count + 1
     with open(path, "rb") as fh:
         fh.seek(0, os.SEEK_END)
         pos = fh.tell()

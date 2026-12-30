@@ -687,6 +687,26 @@ class NotifyTests(unittest.TestCase):
             "googleapi: Error 401: Invalid Credentials, authError"),
             "auth")
 
+    def test_classify_drive_storage_quota_as_quota(self):
+        kit_mount = self.load_kit_mount()
+        for text in (
+                "googleapi: Error 403: The user's Drive storage "
+                "quota has been exceeded., storageQuotaExceeded",
+                "storageQuotaExceeded"):
+            self.assertEqual(kit_mount.classify_error(text), "quota")
+
+    def test_tail_lines_reads_oldest_line_in_full(self):
+        kit_mount = self.load_kit_mount()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "mount.log")
+            with open(path, "w") as fh:
+                fh.write("ERROR: " + "x" * 44 + "\n")
+                for _ in range(199):
+                    fh.write("f" * 40 + "\n")
+            lines = kit_mount._tail_lines(path)
+            self.assertEqual(len(lines), 200)
+            self.assertTrue(lines[0].startswith("ERROR: "))
+
     def test_last_error_ignores_remote_name(self):
         kit_mount = self.load_kit_mount()
         with tempfile.TemporaryDirectory() as tmp:
