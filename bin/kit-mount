@@ -630,9 +630,13 @@ def notify_user(settings, remote, kind, detail=""):
         return
     if sys.platform != "darwin" or os.environ.get("SYNCKIT_NO_NOTIFY"):
         return
-    msg={"quota":f"{remote} storage is full. Free space, then remount.",
-         "auth":f"{remote} sign-in needs attention. Reconnect the account.",
-         "transient":f"{remote} has failed repeatedly. Check kit-mount status."}[kind]
+    # Surface the actual error in the notification itself; sending
+    # the user to hunt through logs is homework we can do for them.
+    first = (detail or "").strip().splitlines()[0][:180] if detail else ""
+    suffix = f" Error: {first}" if first else ""
+    msg={"quota":f"{remote} storage is full. Free space, then remount.{suffix}",
+         "auth":f"{remote} sign-in needs attention. Reconnect the account.{suffix}",
+         "transient":f"{remote} has failed repeatedly.{suffix}"}[kind]
     try:
         subprocess.run(["osascript","-e",'on run argv','-e','display notification (item 1 of argv) with title "EasyMount"','-e','end run',msg],capture_output=True,timeout=10)
     except Exception as e:
@@ -678,7 +682,10 @@ def _serve_offline_cache(settings, remote, mp):
         poll = _env_seconds("SYNCKIT_OFFLINE_POLL", 30)
         while child.poll() is None:
             time.sleep(poll)
-            if _remote_reachable(remote):
+            reachable, kind, _detail = _remote_check(remote)
+            # A slow root listing (timeout) must not veto the real
+            # mount forever: swap back and let the mount try.
+            if reachable or kind == "timeout":
                 print(f"{remote}: remote reachable again; swapping "
                       "offline cache for the real mount", flush=True)
                 _stop_child(child, mp)
@@ -839,6 +846,21 @@ def quota_for(remote):
         pass
     return "quota: —"
 
+def last_error_for(remote):
+    """Most recent error line from the mount log, so status shows
+    what actually failed instead of sending the user to the log."""
+    try:
+        with open(os.path.join(log_dir(), f"mount-{remote}.log")) as fh:
+            lines = fh.readlines()[-200:]
+    except OSError:
+        return ""
+    for line in reversed(lines):
+        low = line.lower()
+        if any(k in low for k in ("error", "critical", "not reachable",
+                                  "did not become healthy", "failed")):
+            return line.strip()[:200]
+    return ""
+
 def cmd_status(settings, names, quota=True):
     quotas={}
     if quota:
@@ -853,6 +875,10 @@ def cmd_status(settings, names, quota=True):
         cache = f"cache: {fmt_bytes(size)}" if size is not None else "cache: —"
         q=quotas.get(remote,"quota: —") if quota else "quota: skipped"
         print(f"{remote:>16}  {state:<12} {agent:<11} {cache:<14} {q:<28} {mp}")
+        if state.strip() != "MOUNTED":
+            err = last_error_for(remote)
+            if err:
+                print(f"{'':>16}  last error: {err}")
 
 
 # ------------------------------------------------------------------ agents

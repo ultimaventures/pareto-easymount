@@ -634,6 +634,17 @@ class CliTests(unittest.TestCase):
         self.assertIn("gdrive-homeaway", res.stdout)
         self.assertIn("quota: 9.0 GiB/10.0 GiB (90%) ⚠", res.stdout)
 
+    def test_status_shows_last_error_from_log(self):
+        log_dir = self.env["SYNCKIT_LOG_DIR"]
+        os.makedirs(log_dir, exist_ok=True)
+        with open(os.path.join(log_dir, "mount-gdrive-sci.log"), "w") as fh:
+            fh.write("2026-12-30 serving mount\n"
+                     "ERROR: storageQuota exceeded for sci\n")
+        res = self.cli("status", "--no-quota")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("last error:", res.stdout)
+        self.assertIn("storageQuota exceeded", res.stdout)
+
     def test_unknown_remote_rejected(self):
         res = self.cli("start", "gdrive-nope")
         self.assertEqual(res.returncode, 2)
