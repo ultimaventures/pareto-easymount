@@ -10,6 +10,7 @@ into the temp dir, never the owner's git-ignored instance file —
 the suite must pass on a fresh clone with no accounts configured.
 """
 
+import importlib.util
 import json
 import os
 import plistlib
@@ -18,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(KIT, "lib"))
@@ -638,6 +640,29 @@ class CliTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         data = json.loads(res.stdout)
         self.assertEqual(data["safety"]["max_delete_percent"], 5)
+
+
+class NotifyTests(unittest.TestCase):
+    def load_kit_mount(self):
+        spec = importlib.util.spec_from_loader(
+            "kit_mount", loader=None)
+        with open(KIT_MOUNT) as fh:
+            code = fh.read()
+        module = importlib.util.module_from_spec(spec)
+        module.__file__ = KIT_MOUNT
+        exec(compile(code, KIT_MOUNT, "exec"), module.__dict__)
+        return module
+
+    def test_macos_notifications_setting_gates_notify_user(self):
+        kit_mount = self.load_kit_mount()
+        for enabled, expected_calls in ((False, 0), (True, 1)):
+            settings = {"notify": {"macos_notifications": enabled}}
+            with mock.patch.object(kit_mount.sys, "platform", "darwin"), \
+                    mock.patch.dict(os.environ, {}, clear=False), \
+                    mock.patch.object(kit_mount.subprocess, "run") as run:
+                os.environ.pop("SYNCKIT_NO_NOTIFY", None)
+                kit_mount.notify_user(settings, "gdrive-trees", "quota")
+            self.assertEqual(run.call_count, expected_calls)
 
 
 class InstallShTests(unittest.TestCase):

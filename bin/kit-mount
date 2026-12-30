@@ -622,8 +622,12 @@ def classify_error(text):
         return "auth"
     return "transient"
 
-def notify_user(remote, kind, detail=""):
+def notify_user(settings, remote, kind, detail=""):
     # Immediate for quota/auth; transient callers gate repetition.
+    # The macos_notifications setting gates only the notification;
+    # logging and fallback behavior stay independent of it.
+    if not settings["notify"]["macos_notifications"]:
+        return
     if sys.platform != "darwin" or os.environ.get("SYNCKIT_NO_NOTIFY"):
         return
     msg={"quota":f"{remote} storage is full. Free space, then remount.",
@@ -716,7 +720,7 @@ def cmd_serve(settings, remote: str):
         if not reachable and kind != "timeout":
             print(f"{remote}: remote not reachable at startup ({kind}): {detail}", file=sys.stderr, flush=True)
             if kind in ("quota","auth"):
-                notify_user(remote, kind, detail)
+                notify_user(settings, remote, kind, detail)
         if settings["mount"]["offline_cache_fallback"] and not reachable and kind != "timeout":
             if not _serve_offline_cache(settings, remote, mp):
                 raise SettingsError(
