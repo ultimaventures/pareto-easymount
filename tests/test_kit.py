@@ -753,6 +753,102 @@ class NotifyTests(unittest.TestCase):
                     kit_mount.last_error_for("error-backup"))
 
 
+class MenubarPluginTests(unittest.TestCase):
+    PLUGIN = os.path.join(KIT, "menubar", "easymount.1m.sh")
+
+    def run_plugin(self, status_body, *args):
+        """Run the plugin against a fake kit in a path containing a
+        space; status_body is the fake kit-mount's shell body."""
+        tmp = tempfile.mkdtemp()
+        kit = os.path.join(tmp, "kit with space")
+        os.makedirs(os.path.join(kit, "bin"))
+        fake = os.path.join(kit, "bin", "kit-mount")
+        with open(fake, "w") as fh:
+            fh.write("#!/bin/sh\n" + status_body)
+        os.chmod(fake, 0o755)
+        env = dict(os.environ, EASYMOUNT_KIT=kit)
+        res = subprocess.run(["sh", self.PLUGIN, *args], env=env,
+                             capture_output=True, text=True)
+        return res, kit
+
+    def test_healthy_status_uses_configured_mountpoint(self):
+        res, kit = self.run_plugin(
+            "echo '        gdrive  MOUNTED      agent: yes  "
+            "cache: 1G      quota: 1G/2G (50%)       /Volumes/Drives/gdrive'\n")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("EasyMount ✓", res.stdout)
+        # Open folder targets the mountpoint status reported, not a
+        # reconstructed ~/Cloud path.
+        self.assertIn('param1="/Volumes/Drives/gdrive"', res.stdout)
+        self.assertNotIn("Cloud/gdrive", res.stdout)
+        # Executable paths are quoted (kit path contains a space).
+        self.assertIn(f'shell="{kit}/bin/kit-mount"', res.stdout)
+
+    def test_pipe_in_mountpoint_does_not_break_menu_label(self):
+        res, _ = self.run_plugin(
+            "echo '        gdrive  MOUNTED      agent: yes  "
+            "cache: 1G      quota: 1G/2G (50%)       "
+            "/Volumes/Team|Shared/gdrive'\n")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        # Label shows a display-safe substitute; the only "|" on the
+        # row is xbar's parameter delimiter.
+        row = [ln for ln in res.stdout.splitlines()
+               if "Team" in ln and "font=Menlo" in ln][0]
+        self.assertIn("/Volumes/Team¦Shared/gdrive", row)
+        self.assertEqual(row.count("|"), 1)
+        # Open folder still targets the real mountpoint, pipe intact.
+        self.assertIn('param1="/Volumes/Team|Shared/gdrive"', res.stdout)
+
+    def test_last_error_line_gets_no_drive_actions(self):
+        # kit-mount prints a "last error: ..." diagnostic under an
+        # unmounted drive; it is not a drive named "last", even
+        # when the error text contains a " /path".
+        res, _ = self.run_plugin(
+            "echo '        gdrive  not mounted  agent: no   "
+            "cache: 1G      quota: 1G/2G (50%)       /Volumes/Drives/gdrive'\n"
+            "echo '                  last error: cannot reach /Volumes/Drives'\n")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("last error: cannot reach", res.stdout)
+        self.assertEqual(res.stdout.count("--Remount"), 1)
+        self.assertEqual(res.stdout.count("--Disconnect"), 1)
+        self.assertEqual(res.stdout.count("--Open folder"), 1)
+        self.assertNotIn('param3="last"', res.stdout)
+
+    def test_remote_named_last_keeps_its_actions(self):
+        res, _ = self.run_plugin(
+            "echo '            last  not mounted  agent: no   "
+            "cache: 1G      quota: 1G/2G (50%)       /Volumes/Drives/last'\n")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn('param3="last"', res.stdout)
+        self.assertIn("--Remount", res.stdout)
+        self.assertIn("--Disconnect", res.stdout)
+
+    def test_failed_status_shows_warning_without_actions(self):
+        res, _ = self.run_plugin(
+            "echo 'kit-mount: settings.yaml not found' >&2\nexit 2\n")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("EasyMount ⚠", res.stdout)
+        self.assertNotIn("EasyMount ✓", res.stdout)
+        self.assertIn("settings.yaml not found", res.stdout)
+        self.assertNotIn("--Disconnect", res.stdout)
+        self.assertNotIn("--Remount", res.stdout)
+
+    def test_disconnect_unloads_agent_before_stopping(self):
+        tmp = tempfile.mkdtemp()
+        log = os.path.join(tmp, "calls.log")
+        fake = os.path.join(tmp, "kit-mount")
+        with open(fake, "w") as fh:
+            fh.write(f'#!/bin/sh\necho "$@" >> "{log}"\n')
+        os.chmod(fake, 0o755)
+        res = subprocess.run(
+            ["sh", self.PLUGIN, "disconnect", fake, "gdrive"],
+            capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        with open(log) as fh:
+            self.assertEqual(fh.read().splitlines(),
+                             ["agents unload gdrive", "stop gdrive"])
+
+
 class InstallShTests(unittest.TestCase):
     def test_install_sh_fails_loudly(self):
         res = subprocess.run(["sh", INSTALL_SH], capture_output=True, text=True)
